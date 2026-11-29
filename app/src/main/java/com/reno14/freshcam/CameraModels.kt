@@ -71,18 +71,6 @@ enum class CameraProfile(
     }
 }
 
-enum class LocalNeuralModel(
-    val shortName: String,
-    val displayName: String,
-    val assetPath: String
-) {
-    CLEAR_REALITY_SPAN(
-        shortName = "SPAN",
-        displayName = "ClearReality SPAN 4x (Zoom 7x-120x)",
-        assetPath = "models/4x-ClearRealityV1.onnx"
-    )
-}
-
 enum class UnifiedAiPreset(
     val shortBadge: String,
     val fullLabel: String,
@@ -90,10 +78,10 @@ enum class UnifiedAiPreset(
     val isCloud: Boolean,
     val level: Int
 ) {
-    OFF("AI Off", "AI Spenta (Scatto Diretto Veloce)", false, false, 0),
-    LOCAL_LOW("AI Bassa", "AI Locale · Bassa (HDR + Dettaglio Naturale)", true, false, 1),
-    LOCAL_MED("AI Media", "AI Locale · Media (HDR + Ombre + Nitidezza)", true, false, 2),
-    LOCAL_HIGH("AI Alta", "AI Locale · Alta (Massimo Contrasto & Dettaglio)", true, false, 3),
+    OFF("AI Off", "AI Spenta (Qualità ISP Massima)", false, false, 0),
+    LOCAL_LOW("AI Bassa", "AI Locale · Bassa (HDR + Nitidezza Naturale)", true, false, 1),
+    LOCAL_MED("AI Media", "AI Locale · Media (Multi-Frame + HDR + Ombre)", true, false, 2),
+    LOCAL_HIGH("AI Alta", "AI Locale · Alta (Multi-Frame 3x + Massima Chiarezza)", true, false, 3),
     CLOUD_FREE_MED("Cloud Gratis", "Cloud Gratis HF · Media", true, true, 2),
     CLOUD_FREE_HIGH("Cloud Max", "Cloud Gratis HF · Alta", true, true, 3)
 }
@@ -164,12 +152,8 @@ data class PhysicalLensInfo(
 data class FreshCamState(
     val profile: CameraProfile = CameraProfile.NATURAL,
     val captureFormat: CaptureFormat = CaptureFormat.NORMAL,
-    // v19: AI Locale e Cloud SPENTE all'avvio per scatti immediati e zero overhead
+    // v20: AI Locale, Cloud e RAW SPENTI all'avvio
     val aiPreset: UnifiedAiPreset = UnifiedAiPreset.OFF,
-    val localNeuralModel: LocalNeuralModel = LocalNeuralModel.CLEAR_REALITY_SPAN,
-    val preferNnapiNpu: Boolean = true,
-    val localAiBackendStatus: String = "Standby (si carica solo su Zoom >= 7x)",
-    // v19: RAW-in-RAM spento all'avvio (attivabile opzionalmente dalle Impostazioni)
     val rawInRamEnabled: Boolean = false,
     val backgroundProcessingEnabled: Boolean = true,
     val backgroundJobsCount: Int = 0,
@@ -177,6 +161,8 @@ data class FreshCamState(
     val cloudApiKey: String = "",
     val cloudEndpointUrl: String = FreeCloudPreset.HF_SWIN2SR_FREE.url,
     val showCloudSetupDialog: Boolean = false,
+    val cloudTestStatus: String? = null,
+    val isTestingCloud: Boolean = false,
     val timerMode: TimerMode = TimerMode.OFF,
     val countdownRemaining: Int = 0,
     val videoResolution: VideoResolution = VideoResolution.UHD_4K,
@@ -187,12 +173,12 @@ data class FreshCamState(
     val activeHardwareExtension: String? = null,
     val hwExtensionsReport: String = "Scansione estensioni HW...",
     val sensorCapabilitiesReport: String = "Scansione sensori...",
-    // v19: Parte in Autofocus (AF), mantenendo scelta tra AF, Manuale e AI Lock
+    // v20: Parte in Autofocus (AF) mantenendo la scelta tra AF / MF / AI Lock
     val focusMode: FocusMode = FocusMode.AUTO,
     val isSubjectLocked: Boolean = false,
     val manualFocusDistance: Float = 0.5f,
     val shootingMode: ShootingMode = ShootingMode.PHOTO,
-    // v19: Flash OFF di default per evitare pre-capture lenti in interno
+    // v20: Flash OFF di default
     val flashMode: FlashMode = FlashMode.OFF,
     val displayZoom: Float = 1.0f,
     val lensZoomRatio: Float = 1.0f,

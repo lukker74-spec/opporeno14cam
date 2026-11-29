@@ -1,7 +1,5 @@
-# Reno14 FreshCam v19.0 (Avvio Pulito, AI Locale Ibrida Full-Res + SPAN Zoom, UI Sistemata)
+# Reno14 FreshCam v21.0 (Base HQ + Salvataggio Token/Preferenze + Client Cloud Diagnostico)
 
-- **Avvio pulito e istantaneo:** AI Locale, AI Cloud e RAW-in-RAM sono **spenti all'avvio**; messa a fuoco su **Autofocus (`AF`)** (con scelta preservata per Manuale e AI Lock); Flash su **Off**; scatto a bassa latenza (`CAPTURE_MODE_MINIMIZE_LATENCY`) con thread dedicato `FreshCam-DirectSave` mai bloccato dalla coda AI.
-- **Nuova AI Locale Ibrida più efficace e più veloce:**
-  - Su **0.6x / 1x / 3.5x (fino a 6.5x)**: elaborazione a **piena risoluzione 12MP** senza alcun downscale distruttivo — Local HDR Tone Mapping (apre le ombre e recupera le luci), denoise selettivo sulle ombre, Clarity multi-scala, micro-nitidezza adattiva e Vibrance protetta sugli incarnati (~0.5–1.0s).
-  - Su **Zoom Spinti (`7x–120x`)**: carica `4x-ClearRealityV1.onnx` (SPAN) solo on-demand lavorando direttamente sul ritaglio ottico reale (3–4x più veloce della v18).
-- **UI sistemata:** l'icona **Impostazioni** è stata spostata nella barra inferiore accanto al cambio camera, eliminando completamente la sovrapposizione con il pulsante Focus in alto.
+- **Tutta la base pulita della v20 già inclusa:** qualità ottica HQ ripristinata (`CAPTURE_MODE_MAXIMIZE_QUALITY` + flag ISP `HIGH_QUALITY`), zero schiacciamenti `16:9` (rapporto nativo sempre preservato), zero ONNX impastato, avvio con AI/Cloud/RAW spenti, `AF` di default, `Flash Off` e icona Impostazioni in basso a destra.
+- **Salvataggio automatico (`SharedPreferences`):** token Cloud, URL endpoint, qualità JPEG, griglia, stabilizzazione e risoluzione video restano salvati anche dopo la chiusura dell'app.
+- **Client Cloud aggiornato + Test in 1 tocco:** su `HTTP 400/415` ritenta automaticamente in `JSON base64`, mostra il messaggio esatto del server (`errorStream`) e integra il pulsante **Testa connessione Cloud** nelle Impostazioni.

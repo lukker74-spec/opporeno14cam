@@ -6,7 +6,9 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.SystemClock
+import android.util.Base64
 import android.util.Log
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -18,27 +20,22 @@ import kotlin.math.sin
 
 data class NeuralProcessResult(
     val bitmap: Bitmap,
-    val modeApplied: String,
-    val backendUsed: String? = null
+    val modeApplied: String
 )
 
 /**
- * Motore AI Locale Ibrido v19 — Veloce, Reale e Senza Perdita di Risoluzione:
- * 1. Su 1x, 0.6x e 3.5x (fino a 6.5x): NON ridimensiona MAI la foto a bassa risoluzione!
- *    Applica in ~0.4-0.9s a piena risoluzione 12MP un algoritmo fotografico completo:
- *    - Mappa di illuminazione multi-scala (Local HDR / Retinex) per aprire le ombre scure
- *      e recuperare le luci forti senza aloni.
- *    - Pulizia croma/ombre adattiva + Micro-contrasto & Nitidezza multi-scala (solo luminanza,
- *      protetta sulle ombre per zero grana aggiunta).
- *    - Vibrance intelligente (esalta i colori spenti proteggendo incarnati e toni già saturi).
- * 2. Su Zoom Spinto (>= 7x): consegna i pixel ottici puri alla rete neurale SPAN 4x (ONNX)
- *    per ricostruire dettagli e bordi dove il sensore ha pochi pixel, più veloce 3x rispetto a v18.
- * 3. Cloud Gratuito opzionale (Hugging Face con token hf_... o URL personalizzato).
+ * Motore AI Locale Full-Res v20 (ZERO ONNX "dipinto a olio", ZERO schiacciamento 16:9):
+ * - Preserva SEMPRE al 100% le proporzioni esatte della foto (verticale 3:4 o orizzontale 4:3).
+ * - Lavora a piena risoluzione senza mai ridurre l'immagine a 350px/640px.
+ * - Combina:
+ *   1. Fusione Multi-Frame di precisione (1px) su AI Media/Alta per ridurre il rumore reale.
+ *   2. Denoise bilaterale selettivo solo sulle ombre scure (Y < 72).
+ *   3. Local HDR Tone Mapping (apre ombre chiuse e recupera alte luci senza aloni).
+ *   4. Clarity multi-scala + micro-nitidezza adattiva (solo luminanza, più decisa su Tele/Zoom).
+ *   5. Vibrance intelligente protetta sugli incarnati.
+ * - Cloud Gratuito opzionale (disattivo all'avvio) con aspect ratio rigidamente preservato.
  */
-class NeuralSuperResEngine(
-    @Suppress("UNUSED_PARAMETER") private val context: Context,
-    private val onnxEngine: OnnxGenerativeEngine
-) {
+class NeuralSuperResEngine(@Suppress("UNUSED_PARAMETER") private val context: Context) {
 
     fun processBurst(
         frames: List<Bitmap>,
@@ -46,8 +43,6 @@ class NeuralSuperResEngine(
         profileIntensity: Float,
         brightnessBoost: Float,
         aiPreset: UnifiedAiPreset,
-        localNeuralModel: LocalNeuralModel,
-        preferNnapiNpu: Boolean,
         activeHardwareExtension: String?,
         activeLens: LensType,
         displayZoom: Float,
@@ -57,10 +52,10 @@ class NeuralSuperResEngine(
         postSavePolish: Boolean
     ): NeuralProcessResult {
         val t0 = SystemClock.elapsedRealtime()
-        val isExtremeZoom = displayZoom >= 6.5f
 
+        // Ritaglio digitale proporzionale esatto (mantiene sempre lo stesso rapporto width/height!)
         val croppedFrames = if (digitalExtraZoom > 1.03f) {
-            frames.map { cropOpticalCenter(it, digitalExtraZoom, keepNativeSize = aiPreset.isEnabled && !aiPreset.isCloud && isExtremeZoom) }
+            frames.map { cropOpticalCenterProportional(it, digitalExtraZoom) }
         } else {
             frames
         }
@@ -94,7 +89,7 @@ class NeuralSuperResEngine(
         val level = aiPreset.level
         var burstUsed = false
 
-        // Fusione Multi-Frame opzionale quando sono stati catturati più fotogrammi (Media/Alta)
+        // 1. Fusione Multi-Frame di base quando disponibili più scatti (Media/Alta)
         if (activeHardwareExtension == null && croppedFrames.size > 1) {
             try {
                 val gradedExtras = croppedFrames.drop(1).map {
@@ -120,39 +115,20 @@ class NeuralSuperResEngine(
         val parts = mutableListOf<String>()
         if (activeHardwareExtension != null) parts.add(activeHardwareExtension)
         if (burstUsed) parts.add("MF ${frames.size}x")
-        var usedBackend: String? = null
 
         if (!aiPreset.isCloud) {
-            if (isExtremeZoom) {
-                // ZOOM SPINTO (>= 7x): Rete Neurale SPAN 4x ONNX sul ritaglio ottico reale + rifinitura HDR
-                val aiOutcome = onnxEngine.enhanceZoomedCrop(
-                    source = working,
-                    model = localNeuralModel,
-                    level = level,
-                    preferNnapi = preferNnapiNpu
-                )
-                usedBackend = aiOutcome.backendUsed
-                if (aiOutcome.error != null) {
-                    parts.add("SPAN ERR: ${aiOutcome.error}")
-                } else {
-                    if (aiOutcome.bitmap !== working && !working.isRecycled) working.recycle()
-                    working = aiOutcome.bitmap
-                    parts.add(aiOutcome.label)
-                }
-                val polishedZoom = enhanceFullResPhoto(working, level = 1, isTele = true)
-                if (polishedZoom !== working && !working.isRecycled) working.recycle()
-                working = polishedZoom
-            } else {
-                // FOTO NORMALI (0.6x / 1x / 3.5x): Algoritmo Full-Res HDR + Pulizia Ombre + Nitidezza Multi-Scala
-                // Mantiene il 100% della nitidezza ottica 12MP con differenza netta e salvataggio rapidissimo!
-                val enhanced = enhanceFullResPhoto(working, level = level, isTele = isTeleLens)
-                if (enhanced !== working && !working.isRecycled) working.recycle()
-                working = enhanced
-                val secStr = String.format(Locale.US, "%.1fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
-                parts.add("AI Full-Res ${aiPreset.shortBadge.removePrefix("AI ")} ($secStr)")
-            }
+            val isZoomed = displayZoom >= 6.5f
+            val enhanced = enhanceFullResPhoto(
+                source = working,
+                level = level,
+                isTele = isTeleLens,
+                isHighZoom = isZoomed
+            )
+            if (enhanced !== working && !working.isRecycled) working.recycle()
+            working = enhanced
+            val secStr = String.format(Locale.US, "%.1fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
+            parts.add("AI Locale ${aiPreset.shortBadge.removePrefix("AI ")} ($secStr)")
         } else {
-            // CLOUD GRATUITO OPZIONALE
             val cloudAlpha = if (level >= 3) 1.0f else 0.78f
             val (cloudBmp, statusMsg) = tryFreeCloudSuperRes(
                 source = working,
@@ -175,20 +151,20 @@ class NeuralSuperResEngine(
 
         return NeuralProcessResult(
             bitmap = working,
-            modeApplied = parts.joinToString(" · "),
-            backendUsed = usedBackend
+            modeApplied = parts.joinToString(" · ")
         )
     }
 
     /**
-     * Motore Fotografico Full-Res v19 (single-pass ottimizzato ~0.4-0.9s su 12MP):
-     * 1. Mappa di illuminazione a larga scala (Local HDR / Retinex): apre le ombre chiuse e
-     *    recupera le alte luci senza schiacciare il contrasto locale.
-     * 2. Micro-contrasto a media scala (Clarity) + Dettaglio fine (Unsharp adattivo su luminanza)
-     *    con blocco automatico sulle ombre scure per non amplificare mai la grana.
-     * 3. Denoise selettivo su ombre e crominanza + Vibrance intelligente (protegge gli incarnati).
+     * Motore Fotografico Full-Res v20:
+     * Lavora esattamente su (w, h) nativi della foto — impossibile deformare o impastare i dettagli.
      */
-    private fun enhanceFullResPhoto(source: Bitmap, level: Int, isTele: Boolean): Bitmap {
+    private fun enhanceFullResPhoto(
+        source: Bitmap,
+        level: Int,
+        isTele: Boolean,
+        isHighZoom: Boolean
+    ): Bitmap {
         val w = source.width
         val h = source.height
         val total = w * h
@@ -196,7 +172,6 @@ class NeuralSuperResEngine(
         val dst = IntArray(total)
         source.getPixels(src, 0, w, 0, 0, w, h)
 
-        // Mappa di illuminazione a larga scala (raggio ampio per HDR locale senza aloni)
         val illumSmallW = max(8, w / 28)
         val illumSmallH = max(8, h / 28)
         val illumTiny = Bitmap.createScaledBitmap(source, illumSmallW, illumSmallH, true)
@@ -206,7 +181,6 @@ class NeuralSuperResEngine(
         illumFull.getPixels(illumPx, 0, w, 0, 0, w, h)
         illumFull.recycle()
 
-        // Mappa a media scala per Clarity / struttura fotografica
         val medSmallW = max(16, w / 6)
         val medSmallH = max(16, h / 6)
         val medTiny = Bitmap.createScaledBitmap(source, medSmallW, medSmallH, true)
@@ -216,44 +190,43 @@ class NeuralSuperResEngine(
         medFull.getPixels(medPx, 0, w, 0, 0, w, h)
         medFull.recycle()
 
-        // Parametri calibrati per rendere il miglioramento chiaramente visibile ma naturale
         val shadowLiftStrength = when (level) {
-            1 -> 0.24f
-            2 -> 0.40f
-            else -> 0.56f
+            1 -> 0.22f
+            2 -> 0.36f
+            else -> 0.50f
         }
         val highlightRecover = when (level) {
             1 -> 0.14f
             2 -> 0.24f
             else -> 0.34f
         }
+        val zoomClarityBonus = if (isHighZoom) 0.14f else if (isTele) 0.06f else 0.0f
         val clarityGain = when (level) {
-            1 -> if (isTele) 0.24f else 0.18f
-            2 -> if (isTele) 0.36f else 0.28f
-            else -> if (isTele) 0.48f else 0.38f
+            1 -> 0.16f + zoomClarityBonus
+            2 -> 0.26f + zoomClarityBonus
+            else -> 0.36f + zoomClarityBonus
         }
+        val zoomSharpBonus = if (isHighZoom) 0.18f else if (isTele) 0.08f else 0.0f
         val fineSharpGain = when (level) {
-            1 -> if (isTele) 0.40f else 0.32f
-            2 -> if (isTele) 0.58f else 0.46f
-            else -> if (isTele) 0.75f else 0.60f
+            1 -> 0.28f + zoomSharpBonus
+            2 -> 0.42f + zoomSharpBonus
+            else -> 0.56f + zoomSharpBonus
         }
         val vibranceBoost = when (level) {
-            1 -> 0.12f
-            2 -> 0.20f
-            else -> 0.28f
+            1 -> 0.10f
+            2 -> 0.18f
+            else -> 0.24f
         }
         val contrastCurve = when (level) {
-            1 -> 0.045f
-            2 -> 0.075f
-            else -> 0.105f
+            1 -> 0.040f
+            2 -> 0.065f
+            else -> 0.090f
         }
-        val noiseGate = if (isTele) 3.5f else 3.0f
+        val noiseGate = if (isHighZoom) 4.2f else if (isTele) 3.6f else 3.2f
 
-        // Pre-calcola LUT S-curve morbida per profondità dei neri e micro-contrasto tonale
         val sCurveDelta = FloatArray(256) { v ->
             val n = v / 255f
-            val s = -contrastCurve * sin(2.0 * Math.PI * n).toFloat()
-            s * 255f
+            -contrastCurve * sin(2.0 * Math.PI * n).toFloat() * 255f
         }
 
         for (y in 1 until h - 1) {
@@ -267,20 +240,17 @@ class NeuralSuperResEngine(
 
                 val yC = 0.299f * r + 0.587f * g + 0.114f * b
 
-                // 1. Denoise bilaterale veloce sulle ombre scure (Y < 72) prima di alzarle!
+                // 1. Denoise bilaterale mirato alle ombre scure (Y < 72) prima dell'HDR
                 if (yC < 72f) {
-                    val n1 = src[idx - w]
-                    val n2 = src[idx + w]
-                    val n3 = src[idx - 1]
-                    val n4 = src[idx + 1]
-                    val n5 = src[idx - w - 1]
-                    val n6 = src[idx + w + 1]
+                    val neighbors = intArrayOf(
+                        src[idx - w], src[idx + w], src[idx - 1], src[idx + 1],
+                        src[idx - w - 1], src[idx + w + 1]
+                    )
                     var sr = r * 2
                     var sg = g * 2
                     var sb = b * 2
                     var sw = 2
-                    val thresh = 15
-                    val neighbors = intArrayOf(n1, n2, n3, n4, n5, n6)
+                    val thresh = 14
                     for (nb in neighbors) {
                         val nr = (nb ushr 16) and 0xFF
                         val ng = (nb ushr 8) and 0xFF
@@ -293,7 +263,7 @@ class NeuralSuperResEngine(
                             sw++
                         }
                     }
-                    val denoiseBlend = ((72f - yC) / 56f).coerceIn(0f, 0.78f)
+                    val denoiseBlend = ((72f - yC) / 56f).coerceIn(0f, 0.72f)
                     r = (r + (sr / sw - r) * denoiseBlend).toInt()
                     g = (g + (sg / sw - g) * denoiseBlend).toInt()
                     b = (b + (sb / sw - b) * denoiseBlend).toInt()
@@ -301,27 +271,25 @@ class NeuralSuperResEngine(
 
                 val yClean = 0.299f * r + 0.587f * g + 0.114f * b
 
-                // 2. Local HDR Tone Mapping guidato dalla mappa di illuminazione a larga scala
+                // 2. Local HDR Tone Mapping (ombre + alte luci)
                 val ic = illumPx[idx]
                 val yIllum = 0.299f * ((ic ushr 16) and 0xFF) + 0.587f * ((ic ushr 8) and 0xFF) + 0.114f * (ic and 0xFF)
 
-                // Apre le ombre in aree realmente scure senza ingrigire i neri puri
-                val shadowMask = ((118f - yIllum) / 118f).coerceIn(0f, 1f)
+                val shadowMask = ((116f - yIllum) / 116f).coerceIn(0f, 1f)
                 val blackAnchor = (yClean / 28f).coerceIn(0f, 1f)
-                val hdrShadowDelta = shadowMask * shadowMask * blackAnchor * shadowLiftStrength * 52f
+                val hdrShadowDelta = shadowMask * shadowMask * blackAnchor * shadowLiftStrength * 48f
 
-                // Recupera le luci alte sovraesposte (finestre, cieli, lampade)
-                val hiMask = ((yIllum - 172f) / 83f).coerceIn(0f, 1f)
-                val hdrHiDelta = -hiMask * hiMask * highlightRecover * 42f
+                val hiMask = ((yIllum - 174f) / 81f).coerceIn(0f, 1f)
+                val hdrHiDelta = -hiMask * hiMask * highlightRecover * 40f
 
-                // 3. Clarity a media scala (struttura e tridimensionalità)
+                // 3. Clarity a media scala
                 val mc = medPx[idx]
                 val yMed = 0.299f * ((mc ushr 16) and 0xFF) + 0.587f * ((mc ushr 8) and 0xFF) + 0.114f * (mc and 0xFF)
-                val medDetail = (yClean - yMed).coerceIn(-24f, 24f)
+                val medDetail = (yClean - yMed).coerceIn(-22f, 22f)
 
-                // 4. Micro-nitidezza ottica fine (solo luminanza, bloccata sulle ombre rumorose e sugli estremi bianchi)
+                // 4. Micro-nitidezza fine (solo su zone ben esposte, zero grana nelle ombre)
                 var fineDetail = 0f
-                if (yClean > 64f) {
+                if (yClean > 66f) {
                     val pN = src[idx - w]
                     val pS = src[idx + w]
                     val pE = src[idx + 1]
@@ -335,13 +303,13 @@ class NeuralSuperResEngine(
                     val absD = abs(d)
                     if (absD > noiseGate) {
                         val sign = if (d >= 0f) 1f else -1f
-                        val ramp = ((yClean - 64f) / 36f).coerceIn(0f, 1f)
+                        val ramp = ((yClean - 66f) / 36f).coerceIn(0f, 1f)
                         val hiGuard = if (yClean > 225f) ((255f - yClean) / 30f).coerceIn(0.15f, 1f) else 1f
-                        fineDetail = sign * (absD - noiseGate).coerceAtMost(22f) * fineSharpGain * ramp * hiGuard
+                        fineDetail = sign * (absD - noiseGate).coerceAtMost(20f) * fineSharpGain * ramp * hiGuard
                     }
                 }
 
-                val clarityGuard = if (yClean < 55f) (yClean / 55f) else if (yClean > 230f) ((255f - yClean) / 25f).coerceIn(0.2f, 1f) else 1f
+                val clarityGuard = if (yClean < 58f) (yClean / 58f) else if (yClean > 230f) ((255f - yClean) / 25f).coerceIn(0.2f, 1f) else 1f
                 val sDelta = sCurveDelta[yClean.toInt().coerceIn(0, 255)]
                 val totalLumaDelta = hdrShadowDelta + hdrHiDelta + sDelta + (medDetail * clarityGain * clarityGuard) + fineDetail
 
@@ -349,12 +317,11 @@ class NeuralSuperResEngine(
                 var fg = (g + totalLumaDelta).coerceIn(0f, 255f)
                 var fb = (b + totalLumaDelta).coerceIn(0f, 255f)
 
-                // 5. Vibrance intelligente (ravviva colori spenti, evita saturazione eccessiva e protegge la pelle)
+                // 5. Vibrance intelligente (protegge incarnati e colori già saturi)
                 val maxCh = max(fr, max(fg, fb))
                 val minCh = min(fr, min(fg, fb))
                 val sat = if (maxCh > 1f) (maxCh - minCh) / maxCh else 0f
                 val avg = (fr + fg + fb) * 0.3333f
-                // Protezione toni pelle (rosso dominante caldo)
                 val isSkinLike = fr > fg && fg > fb && (fr - fb) > 15f && (fr - fg) < 70f
                 val effVibrance = vibranceBoost * (1f - sat) * (if (isSkinLike) 0.45f else 1.0f)
                 fr = (avg + (fr - avg) * (1f + effVibrance)).coerceIn(0f, 255f)
@@ -365,7 +332,6 @@ class NeuralSuperResEngine(
             }
         }
 
-        // Bordi 1px
         for (x in 0 until w) {
             dst[x] = src[x]
             dst[(h - 1) * w + x] = src[(h - 1) * w + x]
@@ -396,68 +362,161 @@ class NeuralSuperResEngine(
         }
     }
 
+    fun testCloudConnection(endpointUrl: String, apiKey: String): String {
+        val tiny = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        tiny.eraseColor(android.graphics.Color.rgb(90, 120, 150))
+        return try {
+            val (bmp, msg) = tryFreeCloudSuperRes(tiny, endpointUrl, apiKey, 1.0f)
+            if (bmp != null && !bmp.isRecycled) bmp.recycle()
+            msg
+        } finally {
+            if (!tiny.isRecycled) tiny.recycle()
+        }
+    }
+
     private fun tryFreeCloudSuperRes(
         source: Bitmap,
         endpointUrl: String,
         apiKey: String,
         blendStrength: Float
     ): Pair<Bitmap?, String> {
-        if (endpointUrl.isBlank()) return null to "Cloud Gratis: URL mancante nelle Impostazioni"
-        if (endpointUrl.contains("huggingface.co") && apiKey.isBlank()) {
-            return null to "Cloud Gratis: inserisci Token gratuito HF (hf_...)"
+        val cleanUrl = endpointUrl.trim()
+        val cleanKey = apiKey.trim()
+        if (cleanUrl.isBlank()) return null to "Cloud: URL mancante nelle Impostazioni"
+        if (cleanUrl.contains("huggingface.co") && cleanKey.isBlank()) {
+            return null to "Cloud: inserisci Token HF (hf_...)"
         }
-        return try {
-            val uploadBmp = scaleToMaxSide(source, 768)
-            val baos = ByteArrayOutputStream()
-            uploadBmp.compress(Bitmap.CompressFormat.JPEG, 92, baos)
-            if (uploadBmp !== source) uploadBmp.recycle()
 
-            val conn = (URL(endpointUrl.trim()).openConnection() as HttpURLConnection).apply {
+        val uploadBmp = scaleToMaxSide(source, 768)
+        val baos = ByteArrayOutputStream()
+        uploadBmp.compress(Bitmap.CompressFormat.JPEG, 92, baos)
+        if (uploadBmp !== source && !uploadBmp.isRecycled) uploadBmp.recycle()
+        val jpegBytes = baos.toByteArray()
+
+        // 1. Primo tentativo: invio binario diretto image/jpeg
+        val first = postCloudPayload(
+            urlStr = cleanUrl,
+            apiKey = cleanKey,
+            contentType = "image/jpeg",
+            payload = jpegBytes
+        )
+
+        // 2. Se il server risponde HTTP 400 o 415 (es. router HF che richiede JSON base64), ritenta subito in JSON!
+        val response = if (first.code == 400 || first.code == 415) {
+            val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+            val jsonBody = JSONObject().put("inputs", b64).toString().toByteArray(Charsets.UTF_8)
+            postCloudPayload(
+                urlStr = cleanUrl,
+                apiKey = cleanKey,
+                contentType = "application/json",
+                payload = jsonBody
+            )
+        } else {
+            first
+        }
+
+        if (response.exceptionMsg != null) {
+            return null to "Cloud: ${response.exceptionMsg}"
+        }
+
+        if (response.code in 200..299 && response.body != null) {
+            val srBmp = decodeCloudImageResponse(response.body)
+                ?: return null to "Cloud: risposta non immagine (${extractErrorText(response.body)})"
+            val targetW = source.width
+            val targetH = source.height
+            val scaledSr = Bitmap.createScaledBitmap(srBmp, targetW, targetH, true)
+            srBmp.recycle()
+            return if (blendStrength >= 0.95f) {
+                scaledSr to "Cloud Gratis OK"
+            } else {
+                val base = source.copy(Bitmap.Config.ARGB_8888, true)
+                val canvas = Canvas(base)
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                    alpha = (blendStrength * 255).toInt().coerceIn(80, 255)
+                }
+                canvas.drawBitmap(scaledSr, 0f, 0f, paint)
+                scaledSr.recycle()
+                base to "Cloud Gratis OK"
+            }
+        }
+
+        val serverDetail = extractErrorText(response.body)
+        val errHint = when (response.code) {
+            401, 403 -> "Token non valido ($serverDetail)"
+            402 -> "Quota gratuita esaurita ($serverDetail)"
+            404 -> "Modello/URL non trovato ($serverDetail)"
+            503 -> "Server in avvio, riprova ($serverDetail)"
+            else -> if (serverDetail.isNotBlank()) "HTTP ${response.code}: $serverDetail" else "HTTP ${response.code}"
+        }
+        return null to "Cloud: $errHint"
+    }
+
+    private data class CloudHttpResponse(
+        val code: Int,
+        val body: ByteArray?,
+        val exceptionMsg: String? = null
+    )
+
+    private fun postCloudPayload(
+        urlStr: String,
+        apiKey: String,
+        contentType: String,
+        payload: ByteArray
+    ): CloudHttpResponse {
+        return try {
+            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 10000
                 readTimeout = 30000
                 doOutput = true
-                setRequestProperty("Content-Type", "image/jpeg")
+                setRequestProperty("Content-Type", contentType)
                 setRequestProperty("Accept", "image/png, image/jpeg, application/json")
                 if (apiKey.isNotBlank()) {
-                    val token = if (apiKey.trim().startsWith("Bearer ")) apiKey.trim() else "Bearer ${apiKey.trim()}"
+                    val token = if (apiKey.startsWith("Bearer ")) apiKey else "Bearer $apiKey"
                     setRequestProperty("Authorization", token)
                 }
             }
-            conn.outputStream.use { it.write(baos.toByteArray()) }
+            conn.outputStream.use { it.write(payload) }
             val code = conn.responseCode
-            if (code in 200..299) {
-                val respBytes = conn.inputStream.use { it.readBytes() }
-                val srBmp = BitmapFactory.decodeByteArray(respBytes, 0, respBytes.size)
-                    ?: return null to "Cloud Gratis: risposta non immagine"
-                val targetW = max(source.width, srBmp.width).coerceAtMost(4096)
-                val targetH = max(source.height, srBmp.height).coerceAtMost(3072)
-                val scaledSr = Bitmap.createScaledBitmap(srBmp, targetW, targetH, true)
-                srBmp.recycle()
-                if (blendStrength >= 0.95f) {
-                    scaledSr to "Cloud Gratis OK"
-                } else {
-                    val base = Bitmap.createScaledBitmap(source, targetW, targetH, true)
-                    val canvas = Canvas(base)
-                    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-                        alpha = (blendStrength * 255).toInt().coerceIn(80, 255)
-                    }
-                    canvas.drawBitmap(scaledSr, 0f, 0f, paint)
-                    scaledSr.recycle()
-                    base to "Cloud Gratis OK"
-                }
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val bytes = stream?.use { it.readBytes() }
+            CloudHttpResponse(code, bytes)
+        } catch (t: Throwable) {
+            CloudHttpResponse(-1, null, t.localizedMessage ?: "errore rete/timeout")
+        }
+    }
+
+    private fun decodeCloudImageResponse(bytes: ByteArray): Bitmap? {
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.let { return it }
+        return try {
+            val txt = String(bytes, Charsets.UTF_8).trim()
+            if (txt.startsWith("{")) {
+                val obj = JSONObject(txt)
+                val b64 = obj.optString("image", obj.optString("output", ""))
+                    .substringAfter("base64,")
+                if (b64.isNotBlank()) {
+                    val decoded = Base64.decode(b64, Base64.DEFAULT)
+                    BitmapFactory.decodeByteArray(decoded, 0, decoded.size)
+                } else null
+            } else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractErrorText(bytes: ByteArray?): String {
+        if (bytes == null || bytes.isEmpty()) return ""
+        return try {
+            val raw = String(bytes, Charsets.UTF_8).trim()
+            if (raw.startsWith("{")) {
+                val obj = JSONObject(raw)
+                val msg = obj.optString("error", obj.optString("message", raw))
+                msg.replace("\n", " ").take(95)
             } else {
-                val errHint = when (code) {
-                    401, 403 -> "Token HF non valido"
-                    402 -> "Quota gratuita HF esaurita"
-                    404 -> "Endpoint non trovato"
-                    503 -> "Server HF in avvio (riprova)"
-                    else -> "HTTP $code"
-                }
-                null to "Cloud Gratis: $errHint"
+                raw.replace("\n", " ").take(95)
             }
-        } catch (e: Throwable) {
-            null to "Cloud Gratis: errore rete/timeout"
+        } catch (_: Throwable) {
+            ""
         }
     }
 
@@ -599,14 +658,13 @@ class NeuralSuperResEngine(
         return out
     }
 
-    private fun cropOpticalCenter(bmp: Bitmap, factor: Float, keepNativeSize: Boolean): Bitmap {
+    private fun cropOpticalCenterProportional(bmp: Bitmap, factor: Float): Bitmap {
         val f = factor.coerceIn(1.0f, 4.0f)
         val newW = (bmp.width / f).toInt().coerceAtLeast(160)
         val newH = (bmp.height / f).toInt().coerceAtLeast(160)
         val sx = (bmp.width - newW) / 2
         val sy = (bmp.height - newH) / 2
         val crop = Bitmap.createBitmap(bmp, sx, sy, newW, newH)
-        if (keepNativeSize) return crop
         val upscaled = Bitmap.createScaledBitmap(crop, bmp.width, bmp.height, true)
         crop.recycle()
         return upscaled

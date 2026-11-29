@@ -12,12 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 25
-        versionName = "19.0.0-smart-local-ai"
-    }
-
-    androidResources {
-        noCompress += "onnx"
+        versionCode = 27
+        versionName = "21.0.0-complete-persist"
     }
 
     buildTypes {
@@ -54,9 +50,6 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.exifinterface:exifinterface:1.3.7")
-
-    // Motore neurale ONNX Runtime (caricato solo on-demand su Zoom Spinto >= 7x)
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.24.2")
 
     val cameraxVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")

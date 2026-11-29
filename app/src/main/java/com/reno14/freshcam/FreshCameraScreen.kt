@@ -135,7 +135,50 @@ private fun resolveLensAndRatio(displayZoom: Float, currentLens: LensType): Pair
 fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var state by remember { mutableStateOf(FreshCamState()) }
+    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v21", Context.MODE_PRIVATE) }
+    var state by remember {
+        val savedPresetName = prefs.getString("cloud_preset", FreeCloudPreset.HF_SWIN2SR_FREE.name)
+        val savedPreset = FreeCloudPreset.entries.firstOrNull { it.name == savedPresetName } ?: FreeCloudPreset.HF_SWIN2SR_FREE
+        val savedUrl = prefs.getString("cloud_url", savedPreset.url) ?: savedPreset.url
+        val savedKey = prefs.getString("cloud_key", "") ?: ""
+        val savedVideoName = prefs.getString("video_res", VideoResolution.UHD_4K.name)
+        val savedVideo = VideoResolution.entries.firstOrNull { it.name == savedVideoName } ?: VideoResolution.UHD_4K
+        mutableStateOf(
+            FreshCamState(
+                freeCloudPreset = savedPreset,
+                cloudEndpointUrl = savedUrl,
+                cloudApiKey = savedKey,
+                jpegQuality = prefs.getInt("jpeg_quality", 97).coerceIn(85, 100),
+                gridEnabled = prefs.getBoolean("grid_enabled", true),
+                stabilizationEnabled = prefs.getBoolean("stab_enabled", true),
+                postSavePolishEnabled = prefs.getBoolean("post_polish", false),
+                videoResolution = savedVideo
+            )
+        )
+    }
+
+    // Salva automaticamente token, URL e preferenze (AI/Cloud/RAW restano sempre spenti al riavvio)
+    LaunchedEffect(
+        state.cloudApiKey,
+        state.cloudEndpointUrl,
+        state.freeCloudPreset,
+        state.jpegQuality,
+        state.gridEnabled,
+        state.stabilizationEnabled,
+        state.postSavePolishEnabled,
+        state.videoResolution
+    ) {
+        prefs.edit()
+            .putString("cloud_key", state.cloudApiKey)
+            .putString("cloud_url", state.cloudEndpointUrl)
+            .putString("cloud_preset", state.freeCloudPreset.name)
+            .putInt("jpeg_quality", state.jpegQuality)
+            .putBoolean("grid_enabled", state.gridEnabled)
+            .putBoolean("stab_enabled", state.stabilizationEnabled)
+            .putBoolean("post_polish", state.postSavePolishEnabled)
+            .putString("video_res", state.videoResolution.name)
+            .apply()
+    }
     var sheet by remember { mutableStateOf(SheetPage.NONE) }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
     var focusRing by remember { mutableStateOf<Offset?>(null) }
@@ -361,7 +404,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             }
         }
 
-        // BARRA SUPERIORE PULITA (v19: l'icona Impostazioni è stata spostata in basso -> zero sovrapposizioni sul Focus!)
+        // BARRA SUPERIORE PULITA (Impostazioni spostate in basso -> zero sovrapposizioni sul Focus)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -589,7 +632,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                 title = { Text("Cloud Gratuito non configurato", fontWeight = FontWeight.Bold) },
                 text = {
                     Text(
-                        "Per usare il Cloud gratuito devi inserire il tuo token gratuito Hugging Face (hf_..., nessuna carta richiesta) oppure un URL di un tuo endpoint gratuito nelle Impostazioni.\n\nIn alternativa puoi attivare la nuova AI Locale Full-Res (100% offline e istantanea)."
+                        "Per usare il Cloud gratuito devi inserire il tuo token gratuito Hugging Face (hf_..., nessuna carta richiesta) oppure un URL di un tuo endpoint gratuito nelle Impostazioni.\n\nIn alternativa puoi usare la nuova AI Locale Full-Res (100% offline e senza deformazioni)."
                     )
                 },
                 confirmButton = {
@@ -614,7 +657,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             )
         }
 
-        // BLOCCO INFERIORE (v19: include l'icona Impostazioni ben distanziata accanto al cambio camera)
+        // BLOCCO INFERIORE (con Impostazioni in basso a destra)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -710,7 +753,6 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Barra scatto bilanciata: [Galleria] --- [Scatto centrato] --- [Cambio Camera] [Impostazioni]
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -783,9 +825,6 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                                         onBackgroundQueueChanged = { count ->
                                             state = state.copy(backgroundJobsCount = count)
                                         },
-                                        onBackendUpdate = { beStatus ->
-                                            state = state.copy(localAiBackendStatus = beStatus)
-                                        },
                                         onResult = { uri, msg ->
                                             state = state.copy(
                                                 lastCapturedUri = uri ?: state.lastCapturedUri,
@@ -823,7 +862,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     )
                 }
 
-                // Destra: Cambio Camera + Impostazioni (spostate qui in basso!)
+                // Destra: Cambio Camera + Impostazioni
                 Row(
                     modifier = Modifier.align(Alignment.CenterEnd),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -871,7 +910,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             }
         }
 
-        // MENU AI LOCALE IBRIDA v19 & CLOUD GRATUITO
+        // MENU AI LOCALE FULL-RES v20 & CLOUD GRATUITO
         if (sheet == SheetPage.AI_SELECTOR) {
             ModalBottomSheet(
                 onDismissRequest = { sheet = SheetPage.NONE },
@@ -884,9 +923,9 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("AI Locale Ibrida v19 (Disattiva all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("AI Locale Full-Res v21 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Su 1x/3.5x: HDR Locale Full-Res 12MP + Pulizia Ombre + Nitidezza (~0.6s).\nSu Zoom 7x-120x: Rete Neurale SPAN 4x sul ritaglio ottico.",
+                        text = "Rimosso il modello ONNX che schiacciava e impastava le foto. Ora lavora sempre a piena risoluzione con proporzioni esatte (Multi-Frame + HDR + Pulizia Ombre + Nitidezza).",
                         fontSize = 11.sp,
                         color = Color(0xFF81C784)
                     )
@@ -916,7 +955,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Text("AI in Cloud (Opzionale · Token gratuito HF)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFB39DDB))
+                    Text("AI in Cloud (Disattiva all'avvio · Token gratuito HF)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFB39DDB))
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(UnifiedAiPreset.CLOUD_FREE_MED, UnifiedAiPreset.CLOUD_FREE_HIGH).forEach { preset ->
@@ -944,7 +983,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
 
                     ToggleRow(
                         title = "Fusione RAW-in-RAM (Sperimentale)",
-                        subtitle = "Spenta di default per massima nitidezza AF; attivala solo su treppiede/soggetti fermi",
+                        subtitle = "Spenta di default; attivala solo per prove su soggetti fermi",
                         checked = state.rawInRamEnabled,
                         onChange = { enabled ->
                             state = state.copy(
@@ -1028,7 +1067,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             }
         }
 
-        // MESSA A FUOCO (Parte in Autofocus AF, mantiene scelta tra AF / Manuale / AI Lock)
+        // MESSA A FUOCO
         if (sheet == SheetPage.FOCUS) {
             ModalBottomSheet(
                 onDismissRequest = { sheet = SheetPage.NONE },
@@ -1060,7 +1099,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
             }
         }
 
-        // IMPOSTAZIONI FOTO, VIDEO & AI v19
+        // IMPOSTAZIONI FOTO, VIDEO & AI v20
         if (sheet == SheetPage.SETTINGS) {
             ModalBottomSheet(
                 onDismissRequest = { sheet = SheetPage.NONE },
@@ -1073,9 +1112,8 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & AI (v19)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto & AI (v21)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(modifier = Modifier.height(4.dp))
-                    Text("AI Neurale Zoom (SPAN): ${state.localAiBackendStatus}", fontSize = 11.sp, color = Color(0xFFFFCA28))
                     Text("Estensioni HW: ${state.hwExtensionsReport}", fontSize = 11.sp, color = Color(0xFF81C784))
                     Text("Sensori: ${state.sensorCapabilitiesReport}", fontSize = 11.sp, color = Color(0xFF4FC3F7))
 
@@ -1084,12 +1122,6 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     Spacer(modifier = Modifier.height(10.dp))
 
                     Text("MOTORE AI LOCALE & BACKGROUND", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFFFCA28))
-                    ToggleRow(
-                        title = "Accelerazione Hardware NPU/DSP (NNAPI)",
-                        subtitle = "Usa NNAPI FP16 per SPAN 4x sugli zoom >= 7x (con fallback CPU 4-Thread)",
-                        checked = state.preferNnapiNpu,
-                        onChange = { state = state.copy(preferNnapiNpu = it) }
-                    )
                     ToggleRow(
                         title = "Elaborazione AI in Background",
                         subtitle = "Sblocca subito lo scatto mentre l'AI elabora la foto in coda separata",
@@ -1227,6 +1259,36 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Button(
+                        onClick = {
+                            val testUrl = state.cloudEndpointUrl
+                            val testKey = state.cloudApiKey
+                            state = state.copy(isTestingCloud = true, cloudTestStatus = "Verifica connessione in corso...")
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    engine.testCloudConnection(testUrl, testKey)
+                                }
+                                state = state.copy(isTestingCloud = false, cloudTestStatus = res)
+                            }
+                        },
+                        enabled = !state.isTestingCloud,
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF5E35B1), contentColor = Color.White)
+                    ) {
+                        Text(if (state.isTestingCloud) "Verifica in corso..." else "Testa connessione Cloud (Token salvato in automatico)")
+                    }
+                    state.cloudTestStatus?.let { statusMsg ->
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val ok = statusMsg.contains("OK", ignoreCase = true)
+                        Text(
+                            text = statusMsg,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (ok) Color(0xFF81C784) else Color(0xFFFF8A80)
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(14.dp))
                     Button(

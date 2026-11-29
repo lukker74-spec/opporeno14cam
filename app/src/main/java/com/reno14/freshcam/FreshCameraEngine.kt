@@ -78,7 +78,7 @@ class FreshCameraEngine(
     private var lastOnExtensionUpdate: ((String?, String) -> Unit)? = null
     private var lastOnBanner: ((String) -> Unit)? = null
 
-    // v19: Thread DEDICATO al salvataggio JPEG Diretto (mai bloccato da coda AI/RAW!)
+    // Thread DEDICATO al salvataggio JPEG Diretto (mai rallentato dalla coda AI)
     private val directSaveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FreshCam-DirectSave")
     }
@@ -91,8 +91,7 @@ class FreshCameraEngine(
     }
     private val pendingBgJobs = AtomicInteger(0)
 
-    private val onnxEngine = OnnxGenerativeEngine(context)
-    private val neuralEngine = NeuralSuperResEngine(context, onnxEngine)
+    private val neuralEngine = NeuralSuperResEngine(context)
     private val rawCapturer = RawBurstCapturer(context)
     private val rawEngine = RawMultiFrameEngine()
 
@@ -123,6 +122,10 @@ class FreshCameraEngine(
         ExifInterface.TAG_APERTURE_VALUE,
         ExifInterface.TAG_SHUTTER_SPEED_VALUE
     )
+
+    fun testCloudConnection(endpointUrl: String, apiKey: String): String {
+        return neuralEngine.testCloudConnection(endpointUrl, apiKey)
+    }
 
     fun discoverLenses(): List<PhysicalLensInfo> {
         val manager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -388,7 +391,7 @@ class FreshCameraEngine(
                     val previewExt = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
                     val capExtBuilder = ImageCapture.Builder()
                         .setJpegQuality(state.jpegQuality.coerceIn(85, 100))
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                     applyFlashBuilder(capExtBuilder, state.flashMode)
                     val capExt = capExtBuilder.build()
 
@@ -409,16 +412,35 @@ class FreshCameraEngine(
                     .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                     .build()
 
-                // v19: Scatto a bassa latenza per azzerare il mosso su 1x e 3.5x senza mandare in stallo l'ISP MediaTek
+                // FIX v20: Ripristina CAPTURE_MODE_MAXIMIZE_QUALITY + flag ISP HIGH_QUALITY (come v18 senza AI)
+                // per riavere subito la massima qualità ottica nativa su 1x e 3.5x!
                 val captureBuilder = ImageCapture.Builder()
                     .setResolutionSelector(resSelector)
                     .setJpegQuality(state.jpegQuality.coerceIn(85, 100))
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
 
                 val pExt = Camera2Interop.Extender(previewBuilder)
                 val cExt = Camera2Interop.Extender(captureBuilder)
 
-                // v19: Manteniamo solo OIS ottico e AF/PRO puliti, senza forzare TONEMAP/SHADING/EDGE/NR che rallentano ID0
+                val nrMode = if (state.captureFormat == CaptureFormat.RAW) {
+                    CaptureRequest.NOISE_REDUCTION_MODE_FAST
+                } else {
+                    CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                }
+                val edgeMode = if (state.captureFormat == CaptureFormat.RAW) {
+                    CaptureRequest.EDGE_MODE_FAST
+                } else {
+                    CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                }
+
+                pExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+                pExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
+                cExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, nrMode)
+                cExt.setCaptureRequestOption(CaptureRequest.EDGE_MODE, edgeMode)
+                cExt.setCaptureRequestOption(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                cExt.setCaptureRequestOption(CaptureRequest.SHADING_MODE, CaptureRequest.SHADING_MODE_HIGH_QUALITY)
+                cExt.setCaptureRequestOption(CaptureRequest.TONEMAP_MODE, CaptureRequest.TONEMAP_MODE_HIGH_QUALITY)
+
                 val oisMode = if (state.stabilizationEnabled) {
                     CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON
                 } else {
@@ -486,6 +508,7 @@ class FreshCameraEngine(
                 val vExt = Camera2Interop.Extender(vBuilder)
                 vExt.setCaptureRequestOption(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, oisMode)
                 vExt.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, videoStabMode)
+                vExt.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 videoCapture = vBuilder.build()
 
                 provider.unbindAll()
@@ -626,7 +649,6 @@ class FreshCameraEngine(
         onStatus: (String) -> Unit,
         onCaptureUnlocked: () -> Unit,
         onBackgroundQueueChanged: (Int) -> Unit,
-        onBackendUpdate: (String) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
         val canUseRawInRam = snapshot.rawInRamEnabled &&
@@ -644,7 +666,6 @@ class FreshCameraEngine(
                     onStatus = onStatus,
                     onCaptureUnlocked = onCaptureUnlocked,
                     onBackgroundQueueChanged = onBackgroundQueueChanged,
-                    onBackendUpdate = onBackendUpdate,
                     onResult = onResult
                 )
                 return
@@ -656,7 +677,6 @@ class FreshCameraEngine(
             onStatus = onStatus,
             onCaptureUnlocked = onCaptureUnlocked,
             onBackgroundQueueChanged = onBackgroundQueueChanged,
-            onBackendUpdate = onBackendUpdate,
             onResult = onResult
         )
     }
@@ -667,7 +687,6 @@ class FreshCameraEngine(
         onStatus: (String) -> Unit,
         onCaptureUnlocked: () -> Unit,
         onBackgroundQueueChanged: (Int) -> Unit,
-        onBackendUpdate: (String) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
         val capturedLocation = if (snapshot.locationTagEnabled) getLastKnownLocation() else null
@@ -698,7 +717,6 @@ class FreshCameraEngine(
                             onStatus = onStatus,
                             onCaptureUnlocked = onCaptureUnlocked,
                             onBackgroundQueueChanged = onBackgroundQueueChanged,
-                            onBackendUpdate = onBackendUpdate,
                             onResult = { uri, msg ->
                                 onResult(uri, "$msg (fallback RAW)")
                             }
@@ -730,9 +748,6 @@ class FreshCameraEngine(
                         } else {
                             snapshot.displayZoom.coerceIn(1.0f, 3.45f)
                         }
-                        val useLocalAi = snapshot.aiPreset.isEnabled && !snapshot.aiPreset.isCloud
-                        val useFreeCloud = snapshot.aiPreset.isEnabled && snapshot.aiPreset.isCloud
-                        val neuralZoomCrop = useLocalAi && snapshot.displayZoom >= 6.5f && digitalZoom > 1.25f
 
                         val rawOutcome = rawEngine.processRawBurst(
                             payload = payload,
@@ -740,7 +755,7 @@ class FreshCameraEngine(
                             profileIntensity = snapshot.profileIntensity,
                             brightnessBoost = snapshot.brightnessBoost,
                             digitalZoomRatio = digitalZoom,
-                            keepCroppedForNeuralZoom = neuralZoomCrop,
+                            keepCroppedForNeuralZoom = false,
                             activeLens = snapshot.activeLens,
                             postSavePolish = snapshot.postSavePolishEnabled
                         )
@@ -748,22 +763,7 @@ class FreshCameraEngine(
                         var finalBitmap = rawOutcome.bitmap
                         var finalLabel = rawOutcome.modeApplied
 
-                        if (useLocalAi && snapshot.displayZoom >= 6.5f) {
-                            val aiRes = onnxEngine.enhanceZoomedCrop(
-                                source = finalBitmap,
-                                model = snapshot.localNeuralModel,
-                                level = snapshot.aiPreset.level,
-                                preferNnapi = snapshot.preferNnapiNpu
-                            )
-                            ContextCompat.getMainExecutor(context).execute {
-                                onBackendUpdate("Attivo · SPAN (${aiRes.backendUsed})")
-                            }
-                            if (aiRes.error == null) {
-                                if (aiRes.bitmap !== finalBitmap && !finalBitmap.isRecycled) finalBitmap.recycle()
-                                finalBitmap = aiRes.bitmap
-                                finalLabel = "$finalLabel + ${aiRes.label}"
-                            }
-                        } else if (useFreeCloud) {
+                        if (snapshot.aiPreset.isEnabled && snapshot.aiPreset.isCloud) {
                             val (cloudBmp, cloudMsg) = neuralEngine.applyFreeCloudToBitmap(
                                 source = finalBitmap,
                                 level = snapshot.aiPreset.level,
@@ -811,7 +811,6 @@ class FreshCameraEngine(
         onStatus: (String) -> Unit,
         onCaptureUnlocked: () -> Unit,
         onBackgroundQueueChanged: (Int) -> Unit,
-        onBackendUpdate: (String) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
         val cap = imageCapture ?: run {
@@ -839,13 +838,14 @@ class FreshCameraEngine(
             !snapshot.postSavePolishEnabled &&
             digitalExtraZoom <= 1.03f
 
-        // v19: Scatto singolo veloce per AI Bassa/Media (zero mosso, salvataggio rapido); 2 frame solo su AI Alta
+        // Scatto singolo rapido su AI Off e AI Bassa; Multi-Frame 2x su AI Media e 3x su AI Alta
         val burstCount = when {
             isDirectPassthrough -> 1
             snapshot.activeHardwareExtension != null -> 1
             !snapshot.aiPreset.isEnabled || snapshot.aiPreset.isCloud -> 1
             snapshot.captureFormat == CaptureFormat.RAW -> 1
-            snapshot.aiPreset.level >= 3 && snapshot.displayZoom < 6.5f -> 2
+            snapshot.aiPreset.level >= 3 -> 3
+            snapshot.aiPreset.level == 2 -> 2
             else -> 1
         }
         val maxSide = 4400
@@ -928,7 +928,6 @@ class FreshCameraEngine(
                                 capturedLocation = capturedLocation,
                                 onCaptureUnlocked = onCaptureUnlocked,
                                 onBackgroundQueueChanged = onBackgroundQueueChanged,
-                                onBackendUpdate = onBackendUpdate,
                                 onResult = onResult
                             )
                         }
@@ -945,7 +944,6 @@ class FreshCameraEngine(
                                 capturedLocation = capturedLocation,
                                 onCaptureUnlocked = onCaptureUnlocked,
                                 onBackgroundQueueChanged = onBackgroundQueueChanged,
-                                onBackendUpdate = onBackendUpdate,
                                 onResult = onResult
                             )
                         } else {
@@ -968,7 +966,6 @@ class FreshCameraEngine(
         capturedLocation: Location?,
         onCaptureUnlocked: () -> Unit,
         onBackgroundQueueChanged: (Int) -> Unit,
-        onBackendUpdate: (String) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
         if (frames.isEmpty()) {
@@ -1000,8 +997,6 @@ class FreshCameraEngine(
                         profileIntensity = snapshot.profileIntensity,
                         brightnessBoost = snapshot.brightnessBoost,
                         aiPreset = snapshot.aiPreset,
-                        localNeuralModel = snapshot.localNeuralModel,
-                        preferNnapiNpu = snapshot.preferNnapiNpu,
                         activeHardwareExtension = snapshot.activeHardwareExtension,
                         activeLens = snapshot.activeLens,
                         displayZoom = snapshot.displayZoom,
@@ -1010,12 +1005,6 @@ class FreshCameraEngine(
                         cloudApiKey = snapshot.cloudApiKey,
                         postSavePolish = snapshot.postSavePolishEnabled
                     )
-                }
-
-                outcome.backendUsed?.let { be ->
-                    ContextCompat.getMainExecutor(context).execute {
-                        onBackendUpdate("Attivo · SPAN ($be)")
-                    }
                 }
 
                 frames.forEach { if (!it.isRecycled && it !== outcome.bitmap) it.recycle() }
@@ -1124,7 +1113,6 @@ class FreshCameraEngine(
         capturedLocation: Location?,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
-        // v19: Usa directSaveExecutor separato dalla coda AI -> salvataggio ISTANTANEO!
         directSaveExecutor.execute {
             try {
                 val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.ITALY).format(Date())
@@ -1173,7 +1161,7 @@ class FreshCameraEngine(
                         Log.w("Reno14FreshCam", "Aggiornamento EXIF diretto parziale", e)
                     }
 
-                    val label = snapshot.activeHardwareExtension ?: "JPEG Diretto"
+                    val label = snapshot.activeHardwareExtension ?: "JPEG Diretto HQ"
                     val gpsNote = if (capturedLocation != null) " · GPS" else ""
                     ContextCompat.getMainExecutor(context).execute {
                         onResult(uri.toString(), "Salvata: $label$gpsNote")
