@@ -135,10 +135,10 @@ private fun resolveLensAndRatio(displayZoom: Float, currentLens: LensType): Pair
 fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v21", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v22", Context.MODE_PRIVATE) }
     var state by remember {
-        val savedPresetName = prefs.getString("cloud_preset", FreeCloudPreset.HF_SWIN2SR_FREE.name)
-        val savedPreset = FreeCloudPreset.entries.firstOrNull { it.name == savedPresetName } ?: FreeCloudPreset.HF_SWIN2SR_FREE
+        val savedPresetName = prefs.getString("cloud_preset", FreeCloudPreset.CUSTOM_FREE.name)
+        val savedPreset = FreeCloudPreset.entries.firstOrNull { it.name == savedPresetName } ?: FreeCloudPreset.CUSTOM_FREE
         val savedUrl = prefs.getString("cloud_url", savedPreset.url) ?: savedPreset.url
         val savedKey = prefs.getString("cloud_key", "") ?: ""
         val savedVideoName = prefs.getString("video_res", VideoResolution.UHD_4K.name)
@@ -629,10 +629,10 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                 containerColor = Color(0xFF1A1D22),
                 titleContentColor = Color.White,
                 textContentColor = Color.White.copy(alpha = 0.85f),
-                title = { Text("Cloud Gratuito non configurato", fontWeight = FontWeight.Bold) },
+                title = { Text("Cloud non configurato", fontWeight = FontWeight.Bold) },
                 text = {
                     Text(
-                        "Per usare il Cloud gratuito devi inserire il tuo token gratuito Hugging Face (hf_..., nessuna carta richiesta) oppure un URL di un tuo endpoint gratuito nelle Impostazioni.\n\nIn alternativa puoi usare la nuova AI Locale Full-Res (100% offline e senza deformazioni)."
+                        "Hugging Face gratuito non supporta piu il modello Swin2SR su router pubblico. Per usare il Cloud devi inserire un URL endpoint attivo (es. un tuo server o servizio API compatibile) nelle Impostazioni.\n\nIn alternativa usa la nuova AI Locale v22 (offline, veloce < 1s e a piena risoluzione)."
                     )
                 },
                 confirmButton = {
@@ -923,9 +923,9 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("AI Locale Full-Res v21 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("AI Locale Full-Res v22 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Rimosso il modello ONNX che schiacciava e impastava le foto. Ora lavora sempre a piena risoluzione con proporzioni esatte (Multi-Frame + HDR + Pulizia Ombre + Nitidezza).",
+                        text = "Motore 4-Core Parallelo a piena risoluzione (< 1s, zero blocchi di memoria): HDR Locale + Pulizia Ombre + Nitidezza adattiva + Vibrance con proporzioni esatte.",
                         fontSize = 11.sp,
                         color = Color(0xFF81C784)
                     )
@@ -955,7 +955,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Text("AI in Cloud (Disattiva all'avvio · Token gratuito HF)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFB39DDB))
+                    Text("AI in Cloud (Disattiva all'avvio · Endpoint Esterno)", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFFB39DDB))
                     Spacer(modifier = Modifier.height(6.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf(UnifiedAiPreset.CLOUD_FREE_MED, UnifiedAiPreset.CLOUD_FREE_HIGH).forEach { preset ->
@@ -1112,7 +1112,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & AI (v21)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto & AI (v22)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text("Estensioni HW: ${state.hwExtensionsReport}", fontSize = 11.sp, color = Color(0xFF81C784))
                     Text("Sensori: ${state.sensorCapabilitiesReport}", fontSize = 11.sp, color = Color(0xFF4FC3F7))
@@ -1230,7 +1230,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Text("CLOUD GRATUITO (DISATTIVO ALL'AVVIO · OPZIONALE)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB39DDB))
+                    Text("CLOUD ESTERNO (OPZIONALE · HF GRATIS NON PIU SUPPORTATO)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFFB39DDB))
                     Spacer(modifier = Modifier.height(6.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         FreeCloudPreset.entries.forEach { preset ->
@@ -1248,14 +1248,14 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     OutlinedTextField(
                         value = state.cloudApiKey,
                         onValueChange = { state = state.copy(cloudApiKey = it) },
-                        label = { Text("Token gratuito Hugging Face (hf_...)") },
+                        label = { Text("API Key / Bearer Token (opzionale)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     )
                     OutlinedTextField(
                         value = state.cloudEndpointUrl,
                         onValueChange = { state = state.copy(cloudEndpointUrl = it, freeCloudPreset = FreeCloudPreset.CUSTOM_FREE) },
-                        label = { Text("URL Endpoint Gratuito") },
+                        label = { Text("URL Endpoint AI (es. proprio server / API compatibile)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
                     )

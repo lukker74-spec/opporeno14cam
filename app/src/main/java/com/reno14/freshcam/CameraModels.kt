@@ -79,20 +79,16 @@ enum class UnifiedAiPreset(
     val level: Int
 ) {
     OFF("AI Off", "AI Spenta (Qualità ISP Massima)", false, false, 0),
-    LOCAL_LOW("AI Bassa", "AI Locale · Bassa (HDR + Nitidezza Naturale)", true, false, 1),
-    LOCAL_MED("AI Media", "AI Locale · Media (Multi-Frame + HDR + Ombre)", true, false, 2),
-    LOCAL_HIGH("AI Alta", "AI Locale · Alta (Multi-Frame 3x + Massima Chiarezza)", true, false, 3),
-    CLOUD_FREE_MED("Cloud Gratis", "Cloud Gratis HF · Media", true, true, 2),
-    CLOUD_FREE_HIGH("Cloud Max", "Cloud Gratis HF · Alta", true, true, 3)
+    LOCAL_LOW("AI Bassa", "AI Locale · Bassa (HDR + Dettaglio Rapido)", true, false, 1),
+    LOCAL_MED("AI Media", "AI Locale · Media (HDR + Ombre + Nitidezza)", true, false, 2),
+    LOCAL_HIGH("AI Alta", "AI Locale · Alta (Massimo Contrasto & Dettaglio)", true, false, 3),
+    CLOUD_FREE_MED("Cloud Media", "Cloud Esterno · Media", true, true, 2),
+    CLOUD_FREE_HIGH("Cloud Alta", "Cloud Esterno · Alta", true, true, 3)
 }
 
 enum class FreeCloudPreset(val label: String, val url: String) {
-    HF_SWIN2SR_FREE(
-        "Hugging Face Gratis (Swin2SR · Token hf_...)",
-        "https://router.huggingface.co/hf-inference/models/caidas/swin2SR-realworld-sr-x4-64-bsrgan-psnr"
-    ),
     CUSTOM_FREE(
-        "URL Personalizzato (es. Space ZeroGPU / Server gratuito)",
+        "Endpoint Personalizzato (Server AI / API esterna)",
         ""
     )
 }
@@ -157,9 +153,9 @@ data class FreshCamState(
     val rawInRamEnabled: Boolean = false,
     val backgroundProcessingEnabled: Boolean = true,
     val backgroundJobsCount: Int = 0,
-    val freeCloudPreset: FreeCloudPreset = FreeCloudPreset.HF_SWIN2SR_FREE,
+    val freeCloudPreset: FreeCloudPreset = FreeCloudPreset.CUSTOM_FREE,
     val cloudApiKey: String = "",
-    val cloudEndpointUrl: String = FreeCloudPreset.HF_SWIN2SR_FREE.url,
+    val cloudEndpointUrl: String = FreeCloudPreset.CUSTOM_FREE.url,
     val showCloudSetupDialog: Boolean = false,
     val cloudTestStatus: String? = null,
     val isTestingCloud: Boolean = false,

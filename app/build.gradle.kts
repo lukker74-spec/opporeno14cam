@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 27
-        versionName = "21.0.0-complete-persist"
+        versionCode = 28
+        versionName = "22.0.0-fast-zero-oom"
     }
 
     buildTypes {

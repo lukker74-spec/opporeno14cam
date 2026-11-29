@@ -85,9 +85,9 @@ class FreshCameraEngine(
     private val rawCaptureExecutor = Executors.newSingleThreadExecutor()
     private val backgroundProcessor = Executors.newSingleThreadExecutor { r ->
         Thread({
-            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            Process.setThreadPriority(Process.THREAD_PRIORITY_DEFAULT)
             r.run()
-        }, "FreshCam-BG-AI")
+        }, "FreshCam-FastBG")
     }
     private val pendingBgJobs = AtomicInteger(0)
 
@@ -838,129 +838,88 @@ class FreshCameraEngine(
             !snapshot.postSavePolishEnabled &&
             digitalExtraZoom <= 1.03f
 
-        // Scatto singolo rapido su AI Off e AI Bassa; Multi-Frame 2x su AI Media e 3x su AI Alta
-        val burstCount = when {
-            isDirectPassthrough -> 1
-            snapshot.activeHardwareExtension != null -> 1
-            !snapshot.aiPreset.isEnabled || snapshot.aiPreset.isCloud -> 1
-            snapshot.captureFormat == CaptureFormat.RAW -> 1
-            snapshot.aiPreset.level >= 3 -> 3
-            snapshot.aiPreset.level == 2 -> 2
-            else -> 1
-        }
-        val maxSide = 4400
-        val collectedFrames = mutableListOf<Bitmap>()
-        var capturedExifMap: Map<String, String> = emptyMap()
-
         if (snapshot.activeHardwareExtension != null) {
             onStatus("Scatto ${snapshot.activeHardwareExtension}...")
-        } else if (burstCount > 1) {
-            onStatus("Acquisizione Multi-Frame ${burstCount}x...")
         }
 
-        fun captureNextFrame(remaining: Int) {
+        try {
             cap.takePicture(
                 ContextCompat.getMainExecutor(context),
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(imageProxy: ImageProxy) {
+                        var rawJpegBytes: ByteArray? = null
+                        var fallbackBmp: Bitmap? = null
+                        val deg = imageProxy.imageInfo.rotationDegrees
+
                         try {
-                            val deg = imageProxy.imageInfo.rotationDegrees
-
-                            if (isDirectPassthrough && imageProxy.format == ImageFormat.JPEG) {
-                                val buf = imageProxy.planes[0].buffer
-                                val rawBytes = ByteArray(buf.remaining())
-                                buf.get(rawBytes)
-                                imageProxy.close()
-                                onCaptureUnlocked()
-                                saveDirectJpegBytes(
-                                    jpegBytes = rawBytes,
-                                    rotationDegrees = deg,
-                                    snapshot = snapshot,
-                                    capturedLocation = capturedLocation,
-                                    onResult = onResult
-                                )
-                                return
-                            }
-
-                            val rawBytes = if (imageProxy.format == ImageFormat.JPEG) {
+                            if (imageProxy.format == ImageFormat.JPEG) {
                                 val buf = imageProxy.planes[0].buffer
                                 val arr = ByteArray(buf.remaining())
                                 buf.get(arr)
-                                arr
-                            } else null
-
-                            if (rawBytes != null && capturedExifMap.isEmpty()) {
-                                capturedExifMap = extractExifMap(rawBytes)
-                            }
-
-                            val rawBmp = if (rawBytes != null) {
-                                BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                                rawJpegBytes = arr
                             } else {
-                                proxyToBitmap(imageProxy)
-                            }
-
-                            if (rawBmp != null) {
-                                val rotated = rotate(rawBmp, deg)
-                                if (rotated !== rawBmp) rawBmp.recycle()
-                                val capped = capSize(rotated, maxSide)
-                                if (capped !== rotated) rotated.recycle()
-                                collectedFrames.add(capped)
+                                fallbackBmp = proxyToBitmap(imageProxy)
                             }
                         } catch (t: Throwable) {
-                            Log.e("Reno14FreshCam", "Errore acquisizione frame", t)
+                            Log.e("Reno14FreshCam", "Errore lettura frame", t)
                         } finally {
                             try { imageProxy.close() } catch (_: Throwable) {}
                         }
 
-                        if (remaining > 1 && collectedFrames.isNotEmpty()) {
-                            captureNextFrame(remaining - 1)
-                        } else {
-                            if (snapshot.backgroundProcessingEnabled) {
-                                onCaptureUnlocked()
-                            } else {
-                                onStatus("Elaborazione AI Locale...")
-                            }
-                            enqueueBackgroundBitmapBurst(
-                                frames = collectedFrames,
-                                exifMap = capturedExifMap,
+                        if (isDirectPassthrough && rawJpegBytes != null) {
+                            onCaptureUnlocked()
+                            saveDirectJpegBytes(
+                                jpegBytes = rawJpegBytes,
+                                rotationDegrees = deg,
                                 snapshot = snapshot,
-                                digitalExtraZoom = digitalExtraZoom,
                                 capturedLocation = capturedLocation,
-                                onCaptureUnlocked = onCaptureUnlocked,
-                                onBackgroundQueueChanged = onBackgroundQueueChanged,
                                 onResult = onResult
                             )
+                            return
                         }
+
+                        if (rawJpegBytes == null && fallbackBmp == null) {
+                            onCaptureUnlocked()
+                            onResult(null, "Errore acquisizione immagine dal sensore")
+                            return
+                        }
+
+                        // Sblocca subito lo scatto ed elabora su worker veloce (decode + AI fuori dal Main Thread!)
+                        if (snapshot.backgroundProcessingEnabled) {
+                            onCaptureUnlocked()
+                        } else {
+                            onStatus("Elaborazione AI Locale...")
+                        }
+
+                        enqueueFastSingleFrameProcessing(
+                            jpegBytes = rawJpegBytes,
+                            fallbackBmp = fallbackBmp,
+                            rotationDegrees = deg,
+                            snapshot = snapshot,
+                            digitalExtraZoom = digitalExtraZoom,
+                            capturedLocation = capturedLocation,
+                            onCaptureUnlocked = onCaptureUnlocked,
+                            onBackgroundQueueChanged = onBackgroundQueueChanged,
+                            onResult = onResult
+                        )
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        if (collectedFrames.isNotEmpty()) {
-                            if (snapshot.backgroundProcessingEnabled) onCaptureUnlocked()
-                            enqueueBackgroundBitmapBurst(
-                                frames = collectedFrames,
-                                exifMap = capturedExifMap,
-                                snapshot = snapshot,
-                                digitalExtraZoom = digitalExtraZoom,
-                                capturedLocation = capturedLocation,
-                                onCaptureUnlocked = onCaptureUnlocked,
-                                onBackgroundQueueChanged = onBackgroundQueueChanged,
-                                onResult = onResult
-                            )
-                        } else {
-                            onCaptureUnlocked()
-                            onResult(null, "Errore scatto: ${exception.message}")
-                        }
+                        onCaptureUnlocked()
+                        onResult(null, "Errore scatto: ${exception.message}")
                     }
                 }
             )
+        } catch (t: Throwable) {
+            onCaptureUnlocked()
+            onResult(null, "Errore avvio scatto: ${t.localizedMessage}")
         }
-
-        captureNextFrame(burstCount)
     }
 
-    private fun enqueueBackgroundBitmapBurst(
-        frames: List<Bitmap>,
-        exifMap: Map<String, String>,
+    private fun enqueueFastSingleFrameProcessing(
+        jpegBytes: ByteArray?,
+        fallbackBmp: Bitmap?,
+        rotationDegrees: Int,
         snapshot: FreshCamState,
         digitalExtraZoom: Float,
         capturedLocation: Location?,
@@ -968,31 +927,47 @@ class FreshCameraEngine(
         onBackgroundQueueChanged: (Int) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
-        if (frames.isEmpty()) {
-            onCaptureUnlocked()
-            onResult(null, "Nessun fotogramma acquisito")
-            return
-        }
-
         val queueSize = pendingBgJobs.incrementAndGet()
         ContextCompat.getMainExecutor(context).execute {
             onBackgroundQueueChanged(queueSize)
         }
 
         backgroundProcessor.execute {
+            var workingBmp: Bitmap? = null
             try {
-                val outcome = if (snapshot.captureFormat == CaptureFormat.RAW) {
-                    NeuralProcessResult(
-                        bitmap = snapshot.profile.applyToBitmap(
-                            source = frames.first(),
-                            strength = 0.0f,
-                            brightnessBoost = snapshot.brightnessBoost
-                        ),
-                        modeApplied = "RAW"
-                    )
+                val exifMap = if (jpegBytes != null) extractExifMap(jpegBytes) else emptyMap()
+                val decoded = if (jpegBytes != null) {
+                    val opts = BitmapFactory.Options().apply {
+                        inMutable = true
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
                 } else {
-                    neuralEngine.processBurst(
-                        frames = frames,
+                    fallbackBmp
+                }
+
+                if (decoded == null) {
+                    ContextCompat.getMainExecutor(context).execute {
+                        onResult(null, "Errore decodifica foto")
+                    }
+                    return@execute
+                }
+
+                val rotated = rotate(decoded, rotationDegrees)
+                if (rotated !== decoded && !decoded.isRecycled) decoded.recycle()
+                workingBmp = capSize(rotated, 4400)
+                if (workingBmp !== rotated && !rotated.isRecycled) rotated.recycle()
+
+                val outcome = if (snapshot.captureFormat == CaptureFormat.RAW) {
+                    val out = snapshot.profile.applyToBitmap(
+                        source = workingBmp,
+                        strength = 0.0f,
+                        brightnessBoost = snapshot.brightnessBoost
+                    )
+                    NeuralProcessResult(bitmap = out, modeApplied = "RAW")
+                } else {
+                    neuralEngine.processSingleFrame(
+                        sourceFrame = workingBmp,
                         profile = snapshot.profile,
                         profileIntensity = snapshot.profileIntensity,
                         brightnessBoost = snapshot.brightnessBoost,
@@ -1007,34 +982,40 @@ class FreshCameraEngine(
                     )
                 }
 
-                frames.forEach { if (!it.isRecycled && it !== outcome.bitmap) it.recycle() }
+                if (outcome.bitmap !== workingBmp && !workingBmp.isRecycled) {
+                    workingBmp.recycle()
+                }
+                workingBmp = outcome.bitmap
 
                 val uri = saveBitmapAsLightweightJpeg(
-                    bitmap = outcome.bitmap,
+                    bitmap = workingBmp,
                     snapshot = snapshot,
                     rawMeta = null,
                     exifMap = exifMap,
                     capturedLocation = capturedLocation
                 )
-                if (!outcome.bitmap.isRecycled) outcome.bitmap.recycle()
 
                 val gpsNote = if (capturedLocation != null) " · GPS" else ""
                 val msg = if (uri != null) "Salvata: ${outcome.modeApplied}$gpsNote" else "Errore salvataggio in Galleria"
 
-                val left = pendingBgJobs.decrementAndGet().coerceAtLeast(0)
                 ContextCompat.getMainExecutor(context).execute {
-                    onBackgroundQueueChanged(left)
-                    if (!snapshot.backgroundProcessingEnabled) onCaptureUnlocked()
                     onResult(uri, msg)
                 }
             } catch (t: Throwable) {
-                Log.e("Reno14FreshCam", "Errore elaborazione foto BG", t)
-                frames.forEach { if (!it.isRecycled) it.recycle() }
+                Log.e("Reno14FreshCam", "Errore elaborazione foto veloce", t)
+                val errText = t.localizedMessage ?: t.javaClass.simpleName
+                ContextCompat.getMainExecutor(context).execute {
+                    onResult(null, "Errore foto: $errText")
+                }
+            } finally {
+                try {
+                    if (workingBmp != null && !workingBmp.isRecycled) workingBmp.recycle()
+                } catch (_: Throwable) {
+                }
                 val left = pendingBgJobs.decrementAndGet().coerceAtLeast(0)
                 ContextCompat.getMainExecutor(context).execute {
                     onBackgroundQueueChanged(left)
                     if (!snapshot.backgroundProcessingEnabled) onCaptureUnlocked()
-                    onResult(null, "Errore foto: ${t.localizedMessage}")
                 }
             }
         }
