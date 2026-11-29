@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v22 FastZeroOOM APK
+name: Build Reno14 FreshCam v24 HwTeleBoost APK
 
 on:
   push:
@@ -54,5 +54,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v22-FastZeroOOM-APK
+          name: Reno14-FreshCam-v24-HwTeleBoost-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
