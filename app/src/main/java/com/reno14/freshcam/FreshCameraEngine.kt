@@ -17,7 +17,10 @@ import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.location.Location
 import android.location.LocationManager
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.Process
 import android.provider.MediaStore
 import android.util.Log
@@ -51,11 +54,13 @@ import androidx.exifinterface.media.ExifInterface
 import androidx.lifecycle.LifecycleOwner
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
@@ -65,6 +70,21 @@ class FreshCameraEngine(
     private val context: Context,
     private val lifecycleOwner: LifecycleOwner
 ) {
+    private data class BindSignature(
+        val extMode: Int?,
+        val useLogical: Boolean,
+        val physicalLens: LensType?,
+        val shootingMode: ShootingMode,
+        val captureFormat: CaptureFormat,
+        val videoResolution: VideoResolution,
+        val stabilizationEnabled: Boolean,
+        val focusMode: FocusMode,
+        val manualFocusDistance: Float,
+        val isoValue: Int,
+        val shutterSpeedDenom: Int,
+        val jpegQuality: Int
+    )
+
     private var cameraProvider: ProcessCameraProvider? = null
     private var extensionsManager: ExtensionsManager? = null
     private var imageCapture: ImageCapture? = null
@@ -72,13 +92,19 @@ class FreshCameraEngine(
     private var activeRecording: Recording? = null
     private var camera: Camera? = null
 
+    private var currentBindSignature: BindSignature? = null
+    private var activeExtensionModeId: Int? = null
+    private var pendingZoomAfterBind: Float? = null
+    private val isBinding = AtomicBoolean(false)
+
     private var lastPreviewView: PreviewView? = null
     private var lastBoundState: FreshCamState? = null
     private var lastOnZoomBounds: ((Float, Float) -> Unit)? = null
     private var lastOnExtensionUpdate: ((String?, String) -> Unit)? = null
     private var lastOnBanner: ((String) -> Unit)? = null
 
-    // Thread DEDICATO al salvataggio JPEG Diretto (mai rallentato dalla coda AI)
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     private val directSaveExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "FreshCam-DirectSave")
     }
@@ -275,18 +301,26 @@ class FreshCameraEngine(
         return "$logicalStr · $teleStr$c2Extra"
     }
 
+    /**
+     * v24: Usa l'estensione hardware NIGHT di Oppo (l'unica multi-frame esposta sulla camera logica ID0)
+     * come potenziatore hardware dedicato al Teleobiettivo (>= 3.5x) sia in modalità Tele HW+ sia in Foto
+     * quando "Tele HW+" è attivo!
+     */
     private fun pickDesiredExtensionMode(state: FreshCamState, extMgr: ExtensionsManager, targetSelector: CameraSelector): Pair<Int, String>? {
         if (state.shootingMode == ShootingMode.VIDEO) return null
         if (state.captureFormat != CaptureFormat.NORMAL) return null
-        if (state.shootingMode == ShootingMode.PHOTO) return null
+        if (state.activeLens == LensType.FRONT) return null
 
-        val candidates: List<Pair<Int, String>> = when (state.shootingMode) {
-            ShootingMode.NIGHT -> listOf(
-                ExtensionMode.NIGHT to "HW Notte",
+        val wantTeleHwBoost = state.shootingMode == ShootingMode.TELE_HW ||
+            (state.shootingMode == ShootingMode.PHOTO && state.hwTeleBoostEnabled && state.displayZoom >= 3.45f)
+
+        val candidates: List<Pair<Int, String>> = when {
+            wantTeleHwBoost -> listOf(
+                ExtensionMode.NIGHT to "HW Tele+",
                 ExtensionMode.HDR to "HW HDR",
                 ExtensionMode.AUTO to "HW Auto"
             )
-            ShootingMode.PORTRAIT -> listOf(
+            state.shootingMode == ShootingMode.PORTRAIT -> listOf(
                 ExtensionMode.BOKEH to "HW Bokeh",
                 ExtensionMode.HDR to "HW HDR",
                 ExtensionMode.AUTO to "HW Auto"
@@ -309,6 +343,7 @@ class FreshCameraEngine(
     fun bind(
         previewView: PreviewView,
         state: FreshCamState,
+        forceRebind: Boolean = false,
         onZoomBounds: (minZ: Float, maxZ: Float) -> Unit,
         onExtensionUpdate: (activeExt: String?, report: String) -> Unit,
         onBanner: (String) -> Unit
@@ -333,10 +368,10 @@ class FreshCameraEngine(
                     extFuture.addListener({
                         val mgr = try { extFuture.get() } catch (_: Throwable) { null }
                         extensionsManager = mgr
-                        bindInternal(provider, mgr, previewView, state, onZoomBounds, onExtensionUpdate, onBanner)
+                        bindInternal(provider, mgr, previewView, state, forceRebind, onZoomBounds, onExtensionUpdate, onBanner)
                     }, ContextCompat.getMainExecutor(context))
                 } else {
-                    bindInternal(provider, extMgr, previewView, state, onZoomBounds, onExtensionUpdate, onBanner)
+                    bindInternal(provider, extMgr, previewView, state, forceRebind, onZoomBounds, onExtensionUpdate, onBanner)
                 }
             } catch (e: Exception) {
                 Log.e("Reno14FreshCam", "Errore inizializzazione CameraProvider", e)
@@ -345,7 +380,7 @@ class FreshCameraEngine(
         }, ContextCompat.getMainExecutor(context))
     }
 
-    private fun rebindLastPreview(onReady: (() -> Unit)? = null) {
+    private fun rebindLastPreview(forceRebind: Boolean = true, onReady: (() -> Unit)? = null) {
         val pv = lastPreviewView
         val st = lastBoundState
         val zb = lastOnZoomBounds
@@ -354,7 +389,7 @@ class FreshCameraEngine(
         val provider = cameraProvider
         if (pv != null && st != null && zb != null && eu != null && bn != null && provider != null) {
             ContextCompat.getMainExecutor(context).execute {
-                bindInternal(provider, extensionsManager, pv, st, zb, eu, bn)
+                bindInternal(provider, extensionsManager, pv, st, forceRebind, zb, eu, bn)
                 onReady?.invoke()
             }
         } else {
@@ -368,13 +403,15 @@ class FreshCameraEngine(
         extMgr: ExtensionsManager?,
         previewView: PreviewView,
         state: FreshCamState,
+        forceRebind: Boolean,
         onZoomBounds: (minZ: Float, maxZ: Float) -> Unit,
         onExtensionUpdate: (activeExt: String?, report: String) -> Unit,
         onBanner: (String) -> Unit
     ) {
         try {
             val physicalSelector = selectorForLens(state.activeLens)
-            val extCandidateSelector = if (state.activeLens != LensType.FRONT && state.forceLogicalHwExtensions) {
+            val useLogicalForExt = state.activeLens != LensType.FRONT && state.forceLogicalHwExtensions
+            val extCandidateSelector = if (useLogicalForExt) {
                 CameraSelector.DEFAULT_BACK_CAMERA
             } else {
                 physicalSelector
@@ -382,26 +419,60 @@ class FreshCameraEngine(
 
             val report = if (extMgr != null) buildDeepExtensionsReport(extMgr) else "Estensioni HW non rilevate"
             val desiredExt = if (extMgr != null) pickDesiredExtensionMode(state, extMgr, extCandidateSelector) else null
+
+            // FIX v24 ANTI-BLOCCO: Calcola la firma reale della sessione.
+            // Se siamo già agganciati a HW Tele+ sulla camera logica, cambiare zoom (es. 3.5x <-> 7x)
+            // NON smonta e non ricrea mai la CameraExtensionSession Oppo (che causava il blocco HAL)!
+            val newSig = BindSignature(
+                extMode = desiredExt?.first,
+                useLogical = (desiredExt != null && useLogicalForExt),
+                physicalLens = if (desiredExt != null && useLogicalForExt) null else state.activeLens,
+                shootingMode = state.shootingMode,
+                captureFormat = state.captureFormat,
+                videoResolution = state.videoResolution,
+                stabilizationEnabled = state.stabilizationEnabled,
+                focusMode = state.focusMode,
+                manualFocusDistance = if (state.focusMode == FocusMode.MANUAL) state.manualFocusDistance else 0.5f,
+                isoValue = if (state.captureFormat == CaptureFormat.PRO) state.isoValue else 0,
+                shutterSpeedDenom = if (state.captureFormat == CaptureFormat.PRO) state.shutterSpeedDenom else 0,
+                jpegQuality = state.jpegQuality
+            )
+
+            if (!forceRebind && camera != null && currentBindSignature == newSig) {
+                val targetZoom = if (activeExtensionModeId != null && useLogicalForExt) {
+                    state.displayZoom
+                } else {
+                    state.lensZoomRatio
+                }
+                setZoom(targetZoom)
+                return
+            }
+
+            isBinding.set(true)
             var activeExtLabel: String? = null
+            var boundExtMode: Int? = null
             var bound: Camera? = null
 
             if (extMgr != null && desiredExt != null) {
                 try {
                     val extSelector = extMgr.getExtensionEnabledCameraSelector(extCandidateSelector, desiredExt.first)
                     val previewExt = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-                    val capExtBuilder = ImageCapture.Builder()
+                    // FIX v24: Configurazione pulita e CTS-compatibile per ColorOS ExtensionMode.NIGHT
+                    // (niente CAPTURE_MODE_MAXIMIZE_QUALITY né Flash Auto che bloccano il pre-capture Oppo)
+                    val capExt = ImageCapture.Builder()
                         .setJpegQuality(state.jpegQuality.coerceIn(85, 100))
-                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    applyFlashBuilder(capExtBuilder, state.flashMode)
-                    val capExt = capExtBuilder.build()
+                        .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                        .build()
 
                     provider.unbindAll()
                     bound = provider.bindToLifecycle(lifecycleOwner, extSelector, previewExt, capExt)
                     imageCapture = capExt
                     activeExtLabel = desiredExt.second
+                    boundExtMode = desiredExt.first
                 } catch (e: Throwable) {
                     Log.w("Reno14FreshCam", "Estensione HW ${desiredExt.second} rifiutata: ${e.message}")
                     activeExtLabel = null
+                    boundExtMode = null
                     bound = null
                 }
             }
@@ -412,8 +483,6 @@ class FreshCameraEngine(
                     .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
                     .build()
 
-                // FIX v20: Ripristina CAPTURE_MODE_MAXIMIZE_QUALITY + flag ISP HIGH_QUALITY (come v18 senza AI)
-                // per riavere subito la massima qualità ottica nativa su 1x e 3.5x!
                 val captureBuilder = ImageCapture.Builder()
                     .setResolutionSelector(resSelector)
                     .setJpegQuality(state.jpegQuality.coerceIn(85, 100))
@@ -520,9 +589,15 @@ class FreshCameraEngine(
             }
 
             camera = bound
+            activeExtensionModeId = boundExtMode
+            currentBindSignature = newSig.copy(extMode = boundExtMode, useLogical = (boundExtMode != null && useLogicalForExt))
             onExtensionUpdate(activeExtLabel, report)
 
-            bound.cameraControl.enableTorch(state.flashMode == FlashMode.TORCH)
+            if (boundExtMode == null) {
+                bound.cameraControl.enableTorch(state.flashMode == FlashMode.TORCH)
+            } else {
+                bound.cameraControl.enableTorch(false)
+            }
 
             if (state.captureFormat != CaptureFormat.PRO) {
                 applyExposureCompensation(state.evCompensation)
@@ -534,19 +609,35 @@ class FreshCameraEngine(
             } catch (_: Throwable) {
             }
 
-            bound.cameraInfo.zoomState.value?.let { zs ->
+            val desiredZoomNow = if (activeExtLabel != null && useLogicalForExt) {
+                state.displayZoom
+            } else if (state.activeLens == LensType.MAIN_50MP && state.displayZoom <= 1.05f) {
+                1.0f
+            } else {
+                state.lensZoomRatio
+            }
+            pendingZoomAfterBind = desiredZoomNow
+
+            // Osserva zoomState così appena l'estensione logica Oppo pubblica i limiti reali applica esattamente 3.5x!
+            val boundRef = bound
+            boundRef.cameraInfo.zoomState.observe(lifecycleOwner) { zs ->
+                if (zs == null || boundRef !== camera) return@observe
                 currentMaxHwZoomRatio = zs.maxZoomRatio
                 onZoomBounds(zs.minZoomRatio, zs.maxZoomRatio)
-                val targetRatio = if (activeExtLabel != null && state.forceLogicalHwExtensions) {
-                    state.displayZoom.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-                } else if (state.activeLens == LensType.MAIN_50MP && state.displayZoom <= 1.05f) {
-                    1.0f.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
-                } else {
-                    state.lensZoomRatio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+                val pending = pendingZoomAfterBind
+                if (pending != null) {
+                    val clamped = pending.coerceIn(zs.minZoomRatio, zs.maxZoomRatio)
+                    boundRef.cameraControl.setZoomRatio(clamped)
+                    if (zs.maxZoomRatio > 1.05f || pending <= 1.05f) {
+                        pendingZoomAfterBind = null
+                    }
                 }
-                bound.cameraControl.setZoomRatio(targetRatio)
             }
+
+            isBinding.set(false)
         } catch (e: Exception) {
+            isBinding.set(false)
+            currentBindSignature = null
             Log.e("Reno14FreshCam", "Errore avvio fotocamera", e)
             onBanner("Attivazione ${state.activeLens.label}")
         }
@@ -570,6 +661,12 @@ class FreshCameraEngine(
     }
 
     fun applyFlashLive(flashMode: FlashMode) {
+        // Non forzare mai Flash/Torcia dentro ExtensionMode.NIGHT (causa stallo HAL su Oppo)
+        if (activeExtensionModeId == ExtensionMode.NIGHT) {
+            imageCapture?.flashMode = ImageCapture.FLASH_MODE_OFF
+            camera?.cameraControl?.enableTorch(false)
+            return
+        }
         val cap = imageCapture
         when (flashMode) {
             FlashMode.OFF -> {
@@ -593,8 +690,13 @@ class FreshCameraEngine(
 
     fun setZoom(ratio: Float) {
         val cam = camera ?: return
-        val zs = cam.cameraInfo.zoomState.value ?: return
+        val zs = cam.cameraInfo.zoomState.value
+        if (zs == null) {
+            pendingZoomAfterBind = ratio
+            return
+        }
         currentMaxHwZoomRatio = zs.maxZoomRatio
+        pendingZoomAfterBind = null
         cam.cameraControl.setZoomRatio(ratio.coerceIn(zs.minZoomRatio, zs.maxZoomRatio))
     }
 
@@ -628,20 +730,46 @@ class FreshCameraEngine(
         return best
     }
 
-    private fun extractExifMap(jpegBytes: ByteArray): Map<String, String> {
+    private fun extractExifMapFromBytes(jpegBytes: ByteArray): Map<String, String> {
         val map = mutableMapOf<String, String>()
         try {
             val exif = ExifInterface(ByteArrayInputStream(jpegBytes))
             for (tag in exifTagsToCopy) {
                 val value = exif.getAttribute(tag)
-                if (!value.isNullOrBlank()) {
-                    map[tag] = value
-                }
+                if (!value.isNullOrBlank()) map[tag] = value
             }
         } catch (e: Exception) {
-            Log.w("Reno14FreshCam", "Lettura EXIF parziale", e)
+            Log.w("Reno14FreshCam", "Lettura EXIF bytes parziale", e)
         }
         return map
+    }
+
+    private fun extractExifMapFromFile(file: File): Map<String, String> {
+        val map = mutableMapOf<String, String>()
+        try {
+            val exif = ExifInterface(file.absolutePath)
+            for (tag in exifTagsToCopy) {
+                val value = exif.getAttribute(tag)
+                if (!value.isNullOrBlank()) map[tag] = value
+            }
+        } catch (e: Exception) {
+            Log.w("Reno14FreshCam", "Lettura EXIF file parziale", e)
+        }
+        return map
+    }
+
+    private fun readExifRotationDegrees(file: File): Int {
+        return try {
+            val exif = ExifInterface(file.absolutePath)
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } catch (_: Throwable) {
+            0
+        }
     }
 
     fun shootInstant(
@@ -651,10 +779,16 @@ class FreshCameraEngine(
         onBackgroundQueueChanged: (Int) -> Unit,
         onResult: (uriString: String?, message: String) -> Unit
     ) {
+        if (isBinding.get()) {
+            onCaptureUnlocked()
+            onResult(null, "Attendi un istante: cambio ottica in corso...")
+            return
+        }
+
         val canUseRawInRam = snapshot.rawInRamEnabled &&
             snapshot.shootingMode == ShootingMode.PHOTO &&
             snapshot.captureFormat == CaptureFormat.NORMAL &&
-            snapshot.activeHardwareExtension == null &&
+            activeExtensionModeId == null &&
             (snapshot.activeLens == LensType.MAIN_50MP || snapshot.activeLens == LensType.TELE_50MP)
 
         if (canUseRawInRam && pendingBgJobs.get() < 2) {
@@ -672,6 +806,19 @@ class FreshCameraEngine(
             }
         }
 
+        // FIX v24: Per TUTTI gli scatti con Estensione HW Oppo (HW Tele+ / HW Bokeh) usa il percorso
+        // OutputFileOptions (CTS-verified) con Watchdog anti-blocco da 9.5s e cooldown HAL 350ms!
+        if (activeExtensionModeId != null) {
+            shootHwExtensionSafePath(
+                snapshot = snapshot,
+                onStatus = onStatus,
+                onCaptureUnlocked = onCaptureUnlocked,
+                onBackgroundQueueChanged = onBackgroundQueueChanged,
+                onResult = onResult
+            )
+            return
+        }
+
         shootStandardPath(
             snapshot = snapshot,
             onStatus = onStatus,
@@ -679,6 +826,187 @@ class FreshCameraEngine(
             onBackgroundQueueChanged = onBackgroundQueueChanged,
             onResult = onResult
         )
+    }
+
+    /**
+     * Percorso dedicato e anti-blocco per Estensioni HW Oppo (HW Tele+ / HW Bokeh):
+     * - Usa ImageCapture.OutputFileOptions (salvataggio diretto su MediaStore o file temporaneo)
+     *   invece di OnImageCapturedCallback/ImageProxy che mandava in deadlock l'HAL ColorOS.
+     * - Watchdog automatico da 9.5s: se l'HAL Oppo si blocca, sblocca lo scatto e ripristina la sessione!
+     * - Cooldown di 350ms a fine scatto per permettere scatti ravvicinati di confronto senza blocchi.
+     */
+    private fun shootHwExtensionSafePath(
+        snapshot: FreshCamState,
+        onStatus: (String) -> Unit,
+        onCaptureUnlocked: () -> Unit,
+        onBackgroundQueueChanged: (Int) -> Unit,
+        onResult: (uriString: String?, message: String) -> Unit
+    ) {
+        val cap = imageCapture ?: run {
+            onCaptureUnlocked()
+            onResult(null, "Fotocamera non pronta")
+            return
+        }
+
+        val capturedLocation = if (snapshot.locationTagEnabled) getLastKnownLocation() else null
+        val extLabel = snapshot.activeHardwareExtension ?: "HW Tele+"
+
+        val requestedRatio = if (snapshot.forceLogicalHwExtensions) snapshot.displayZoom else snapshot.lensZoomRatio
+        val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
+            (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
+        } else {
+            1.0f
+        }
+
+        val needsPostProcess = snapshot.aiPreset.isEnabled ||
+            snapshot.profile != CameraProfile.NATURAL ||
+            abs(snapshot.brightnessBoost) >= 0.005f ||
+            snapshot.postSavePolishEnabled ||
+            digitalExtraZoom > 1.03f
+
+        onStatus("Scatto $extLabel (tieni fermo)...")
+
+        val completed = AtomicBoolean(false)
+        val watchdog = Runnable {
+            if (completed.compareAndSet(false, true)) {
+                Log.w("Reno14FreshCam", "Watchdog: timeout HAL su $extLabel, ripristino sessione...")
+                onCaptureUnlocked()
+                onResult(null, "Timeout $extLabel: ripristino fotocamera...")
+                rebindLastPreview(forceRebind = true)
+            }
+        }
+        mainHandler.postDelayed(watchdog, 9500L)
+
+        fun finishUnlockWithCooldown() {
+            mainHandler.postDelayed({
+                onCaptureUnlocked()
+            }, 350L)
+        }
+
+        if (!needsPostProcess) {
+            // Salvataggio DIRETTO su MediaStore tramite OutputFileOptions (zero ImageProxy, EXIF nativi Oppo intatti!)
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.ITALY).format(Date())
+            val zoomTag = "${String.format(Locale.US, "%.1f", snapshot.displayZoom)}x"
+            val name = "FreshCam_HWTele_${zoomTag}_$stamp.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/Reno14FreshCam")
+                }
+            }
+            val outOpts = ImageCapture.OutputFileOptions.Builder(
+                context.contentResolver,
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            ).build()
+
+            try {
+                cap.takePicture(
+                    outOpts,
+                    directSaveExecutor,
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            if (!completed.compareAndSet(false, true)) return
+                            mainHandler.removeCallbacks(watchdog)
+
+                            val savedUri = outputFileResults.savedUri
+                            if (savedUri != null && capturedLocation != null) {
+                                tagGpsOnUri(savedUri, capturedLocation)
+                            }
+                            val gpsNote = if (capturedLocation != null) " · GPS" else ""
+                            val zoomNote = String.format(Locale.US, "%.1fx", snapshot.displayZoom)
+                            ContextCompat.getMainExecutor(context).execute {
+                                finishUnlockWithCooldown()
+                                onResult(savedUri?.toString(), "Salvata: $extLabel $zoomNote$gpsNote")
+                            }
+                        }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            if (!completed.compareAndSet(false, true)) return
+                            mainHandler.removeCallbacks(watchdog)
+                            Log.e("Reno14FreshCam", "Errore $extLabel", exception)
+                            ContextCompat.getMainExecutor(context).execute {
+                                onCaptureUnlocked()
+                                onResult(null, "Errore $extLabel: ${exception.message}")
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(watchdog)
+                    onCaptureUnlocked()
+                    onResult(null, "Errore avvio $extLabel: ${t.localizedMessage}")
+                }
+            }
+        } else {
+            // Percorso ibrido: cattura sicura su file temporaneo (zero ImageProxy!) -> poi GPU AI / Profilo / Zoom extra
+            val tempFile = File(context.cacheDir, "hw_ext_${System.currentTimeMillis()}.jpg")
+            val outOpts = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+            try {
+                cap.takePicture(
+                    outOpts,
+                    directSaveExecutor,
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            if (!completed.compareAndSet(false, true)) {
+                                try { tempFile.delete() } catch (_: Throwable) {}
+                                return
+                            }
+                            mainHandler.removeCallbacks(watchdog)
+
+                            ContextCompat.getMainExecutor(context).execute {
+                                if (snapshot.backgroundProcessingEnabled) {
+                                    finishUnlockWithCooldown()
+                                } else {
+                                    onStatus("Rifinitura GPU $extLabel...")
+                                }
+                            }
+
+                            enqueueFastFileProcessing(
+                                tempFile = tempFile,
+                                snapshot = snapshot,
+                                digitalExtraZoom = digitalExtraZoom,
+                                capturedLocation = capturedLocation,
+                                onCaptureUnlocked = onCaptureUnlocked,
+                                onBackgroundQueueChanged = onBackgroundQueueChanged,
+                                onResult = onResult
+                            )
+                        }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            if (!completed.compareAndSet(false, true)) return
+                            mainHandler.removeCallbacks(watchdog)
+                            try { tempFile.delete() } catch (_: Throwable) {}
+                            ContextCompat.getMainExecutor(context).execute {
+                                onCaptureUnlocked()
+                                onResult(null, "Errore $extLabel: ${exception.message}")
+                            }
+                        }
+                    }
+                )
+            } catch (t: Throwable) {
+                if (completed.compareAndSet(false, true)) {
+                    mainHandler.removeCallbacks(watchdog)
+                    try { tempFile.delete() } catch (_: Throwable) {}
+                    onCaptureUnlocked()
+                    onResult(null, "Errore avvio $extLabel: ${t.localizedMessage}")
+                }
+            }
+        }
+    }
+
+    private fun tagGpsOnUri(uri: Uri, location: Location) {
+        try {
+            context.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                val exif = ExifInterface(pfd.fileDescriptor)
+                exif.setGpsInfo(location)
+                exif.saveAttributes()
+            }
+        } catch (e: Exception) {
+            Log.w("Reno14FreshCam", "GPS tag parziale", e)
+        }
     }
 
     private fun shootRawInRamToBackground(
@@ -697,6 +1025,7 @@ class FreshCameraEngine(
         ContextCompat.getMainExecutor(context).execute {
             try {
                 cameraProvider?.unbindAll()
+                currentBindSignature = null
             } catch (_: Throwable) {
             }
 
@@ -711,7 +1040,7 @@ class FreshCameraEngine(
                 if (res.isFailure) {
                     val reason = res.exceptionOrNull()?.message ?: "RAW non disponibile"
                     Log.w("Reno14FreshCam", "Fallback da RAW-in-RAM: $reason")
-                    rebindLastPreview {
+                    rebindLastPreview(forceRebind = true) {
                         shootStandardPath(
                             snapshot = snapshot.copy(rawInRamEnabled = false),
                             onStatus = onStatus,
@@ -727,7 +1056,7 @@ class FreshCameraEngine(
 
                 val payload = res.getOrThrow()
 
-                rebindLastPreview {
+                rebindLastPreview(forceRebind = true) {
                     if (snapshot.backgroundProcessingEnabled) {
                         onCaptureUnlocked()
                     }
@@ -821,32 +1150,40 @@ class FreshCameraEngine(
 
         val capturedLocation = if (snapshot.locationTagEnabled) getLastKnownLocation() else null
 
-        val requestedRatio = if (snapshot.activeHardwareExtension != null && snapshot.forceLogicalHwExtensions) {
-            snapshot.displayZoom
-        } else {
-            snapshot.lensZoomRatio
-        }
+        val requestedRatio = snapshot.lensZoomRatio
         val digitalExtraZoom = if (requestedRatio > currentMaxHwZoomRatio && snapshot.displayZoom >= 3.45f) {
             (requestedRatio / currentMaxHwZoomRatio).coerceIn(1.0f, 4.0f)
         } else {
             1.0f
         }
 
-        val isDirectPassthrough = (!snapshot.aiPreset.isEnabled || (snapshot.activeHardwareExtension != null && !snapshot.aiPreset.isCloud)) &&
+        val isDirectPassthrough = !snapshot.aiPreset.isEnabled &&
             snapshot.profile == CameraProfile.NATURAL &&
             abs(snapshot.brightnessBoost) < 0.005f &&
             !snapshot.postSavePolishEnabled &&
             digitalExtraZoom <= 1.03f
 
-        if (snapshot.activeHardwareExtension != null) {
-            onStatus("Scatto ${snapshot.activeHardwareExtension}...")
+        val completed = AtomicBoolean(false)
+        val watchdog = Runnable {
+            if (completed.compareAndSet(false, true)) {
+                onCaptureUnlocked()
+                onResult(null, "Timeout scatto: ripristino fotocamera...")
+                rebindLastPreview(forceRebind = true)
+            }
         }
+        mainHandler.postDelayed(watchdog, 8000L)
 
         try {
             cap.takePicture(
                 ContextCompat.getMainExecutor(context),
                 object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(imageProxy: ImageProxy) {
+                        if (!completed.compareAndSet(false, true)) {
+                            try { imageProxy.close() } catch (_: Throwable) {}
+                            return
+                        }
+                        mainHandler.removeCallbacks(watchdog)
+
                         var rawJpegBytes: ByteArray? = null
                         var fallbackBmp: Bitmap? = null
                         val deg = imageProxy.imageInfo.rotationDegrees
@@ -884,11 +1221,10 @@ class FreshCameraEngine(
                             return
                         }
 
-                        // Sblocca subito lo scatto ed elabora su worker veloce (decode + AI fuori dal Main Thread!)
                         if (snapshot.backgroundProcessingEnabled) {
                             onCaptureUnlocked()
                         } else {
-                            onStatus("Elaborazione AI Locale...")
+                            onStatus("Elaborazione AI Locale GPU...")
                         }
 
                         enqueueFastSingleFrameProcessing(
@@ -905,14 +1241,133 @@ class FreshCameraEngine(
                     }
 
                     override fun onError(exception: ImageCaptureException) {
+                        if (!completed.compareAndSet(false, true)) return
+                        mainHandler.removeCallbacks(watchdog)
                         onCaptureUnlocked()
                         onResult(null, "Errore scatto: ${exception.message}")
                     }
                 }
             )
         } catch (t: Throwable) {
-            onCaptureUnlocked()
-            onResult(null, "Errore avvio scatto: ${t.localizedMessage}")
+            if (completed.compareAndSet(false, true)) {
+                mainHandler.removeCallbacks(watchdog)
+                onCaptureUnlocked()
+                onResult(null, "Errore avvio scatto: ${t.localizedMessage}")
+            }
+        }
+    }
+
+    private fun decodeBoundedBitmap(jpegBytes: ByteArray, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, bounds)
+        var sample = 1
+        val longest = max(bounds.outWidth, bounds.outHeight)
+        while (longest / (sample * 2) >= maxSide) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+    }
+
+    private fun decodeBoundedFile(file: File, maxSide: Int): Bitmap? {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        var sample = 1
+        val longest = max(bounds.outWidth, bounds.outHeight)
+        while (longest / (sample * 2) >= maxSide) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        return BitmapFactory.decodeFile(file.absolutePath, opts)
+    }
+
+    private fun enqueueFastFileProcessing(
+        tempFile: File,
+        snapshot: FreshCamState,
+        digitalExtraZoom: Float,
+        capturedLocation: Location?,
+        onCaptureUnlocked: () -> Unit,
+        onBackgroundQueueChanged: (Int) -> Unit,
+        onResult: (uriString: String?, message: String) -> Unit
+    ) {
+        val queueSize = pendingBgJobs.incrementAndGet()
+        ContextCompat.getMainExecutor(context).execute {
+            onBackgroundQueueChanged(queueSize)
+        }
+
+        backgroundProcessor.execute {
+            var decodedBmp: Bitmap? = null
+            var resultBmp: Bitmap? = null
+            try {
+                val exifMap = extractExifMapFromFile(tempFile)
+                val rotationDegrees = readExifRotationDegrees(tempFile)
+                decodedBmp = decodeBoundedFile(tempFile, maxSide = 4400)
+                if (decodedBmp == null) {
+                    ContextCompat.getMainExecutor(context).execute {
+                        onResult(null, "Errore decodifica scatto HW")
+                    }
+                    return@execute
+                }
+
+                val outcome = neuralEngine.processSingleFrame(
+                    sourceFrame = decodedBmp,
+                    rotationDegrees = rotationDegrees,
+                    profile = snapshot.profile,
+                    profileIntensity = snapshot.profileIntensity,
+                    brightnessBoost = snapshot.brightnessBoost,
+                    aiPreset = snapshot.aiPreset,
+                    activeHardwareExtension = snapshot.activeHardwareExtension,
+                    activeLens = snapshot.activeLens,
+                    displayZoom = snapshot.displayZoom,
+                    digitalExtraZoom = digitalExtraZoom,
+                    cloudEndpointUrl = snapshot.cloudEndpointUrl,
+                    cloudApiKey = snapshot.cloudApiKey,
+                    postSavePolish = snapshot.postSavePolishEnabled
+                )
+
+                resultBmp = outcome.bitmap
+                if (resultBmp !== decodedBmp && !decodedBmp.isRecycled) {
+                    decodedBmp.recycle()
+                    decodedBmp = null
+                }
+
+                val uri = saveBitmapAsLightweightJpeg(
+                    bitmap = resultBmp,
+                    snapshot = snapshot,
+                    rawMeta = null,
+                    exifMap = exifMap,
+                    capturedLocation = capturedLocation
+                )
+
+                val gpsNote = if (capturedLocation != null) " · GPS" else ""
+                val msg = if (uri != null) "Salvata: ${outcome.modeApplied}$gpsNote" else "Errore salvataggio in Galleria"
+
+                ContextCompat.getMainExecutor(context).execute {
+                    onResult(uri, msg)
+                }
+            } catch (t: Throwable) {
+                Log.e("Reno14FreshCam", "Errore elaborazione file HW", t)
+                ContextCompat.getMainExecutor(context).execute {
+                    onResult(null, "Errore foto: ${t.localizedMessage}")
+                }
+            } finally {
+                try { tempFile.delete() } catch (_: Throwable) {}
+                try {
+                    if (decodedBmp != null && !decodedBmp.isRecycled) decodedBmp.recycle()
+                    if (resultBmp != null && !resultBmp.isRecycled) resultBmp.recycle()
+                } catch (_: Throwable) {}
+                val left = pendingBgJobs.decrementAndGet().coerceAtLeast(0)
+                ContextCompat.getMainExecutor(context).execute {
+                    onBackgroundQueueChanged(left)
+                    if (!snapshot.backgroundProcessingEnabled) onCaptureUnlocked()
+                }
+            }
         }
     }
 
@@ -933,41 +1388,37 @@ class FreshCameraEngine(
         }
 
         backgroundProcessor.execute {
-            var workingBmp: Bitmap? = null
+            var decodedBmp: Bitmap? = null
+            var resultBmp: Bitmap? = null
             try {
-                val exifMap = if (jpegBytes != null) extractExifMap(jpegBytes) else emptyMap()
-                val decoded = if (jpegBytes != null) {
-                    val opts = BitmapFactory.Options().apply {
-                        inMutable = true
-                        inPreferredConfig = Bitmap.Config.ARGB_8888
-                    }
-                    BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
+                val exifMap = if (jpegBytes != null) extractExifMapFromBytes(jpegBytes) else emptyMap()
+                decodedBmp = if (jpegBytes != null) {
+                    decodeBoundedBitmap(jpegBytes, maxSide = 4400)
                 } else {
                     fallbackBmp
                 }
 
-                if (decoded == null) {
+                if (decodedBmp == null) {
                     ContextCompat.getMainExecutor(context).execute {
                         onResult(null, "Errore decodifica foto")
                     }
                     return@execute
                 }
 
-                val rotated = rotate(decoded, rotationDegrees)
-                if (rotated !== decoded && !decoded.isRecycled) decoded.recycle()
-                workingBmp = capSize(rotated, 4400)
-                if (workingBmp !== rotated && !rotated.isRecycled) rotated.recycle()
-
                 val outcome = if (snapshot.captureFormat == CaptureFormat.RAW) {
+                    val rotated = rotate(decodedBmp, rotationDegrees)
+                    if (rotated !== decodedBmp && !decodedBmp.isRecycled) decodedBmp.recycle()
+                    decodedBmp = rotated
                     val out = snapshot.profile.applyToBitmap(
-                        source = workingBmp,
+                        source = decodedBmp,
                         strength = 0.0f,
                         brightnessBoost = snapshot.brightnessBoost
                     )
                     NeuralProcessResult(bitmap = out, modeApplied = "RAW")
                 } else {
                     neuralEngine.processSingleFrame(
-                        sourceFrame = workingBmp,
+                        sourceFrame = decodedBmp,
+                        rotationDegrees = rotationDegrees,
                         profile = snapshot.profile,
                         profileIntensity = snapshot.profileIntensity,
                         brightnessBoost = snapshot.brightnessBoost,
@@ -982,13 +1433,14 @@ class FreshCameraEngine(
                     )
                 }
 
-                if (outcome.bitmap !== workingBmp && !workingBmp.isRecycled) {
-                    workingBmp.recycle()
+                resultBmp = outcome.bitmap
+                if (resultBmp !== decodedBmp && !decodedBmp.isRecycled) {
+                    decodedBmp.recycle()
+                    decodedBmp = null
                 }
-                workingBmp = outcome.bitmap
 
                 val uri = saveBitmapAsLightweightJpeg(
-                    bitmap = workingBmp,
+                    bitmap = resultBmp,
                     snapshot = snapshot,
                     rawMeta = null,
                     exifMap = exifMap,
@@ -1002,14 +1454,15 @@ class FreshCameraEngine(
                     onResult(uri, msg)
                 }
             } catch (t: Throwable) {
-                Log.e("Reno14FreshCam", "Errore elaborazione foto veloce", t)
+                Log.e("Reno14FreshCam", "Errore elaborazione foto GPU", t)
                 val errText = t.localizedMessage ?: t.javaClass.simpleName
                 ContextCompat.getMainExecutor(context).execute {
                     onResult(null, "Errore foto: $errText")
                 }
             } finally {
                 try {
-                    if (workingBmp != null && !workingBmp.isRecycled) workingBmp.recycle()
+                    if (decodedBmp != null && !decodedBmp.isRecycled) decodedBmp.recycle()
+                    if (resultBmp != null && !resultBmp.isRecycled) resultBmp.recycle()
                 } catch (_: Throwable) {
                 }
                 val left = pendingBgJobs.decrementAndGet().coerceAtLeast(0)
@@ -1142,7 +1595,7 @@ class FreshCameraEngine(
                         Log.w("Reno14FreshCam", "Aggiornamento EXIF diretto parziale", e)
                     }
 
-                    val label = snapshot.activeHardwareExtension ?: "JPEG Diretto HQ"
+                    val label = "JPEG Diretto HQ"
                     val gpsNote = if (capturedLocation != null) " · GPS" else ""
                     ContextCompat.getMainExecutor(context).execute {
                         onResult(uri.toString(), "Salvata: $label$gpsNote")
@@ -1242,12 +1695,5 @@ class FreshCameraEngine(
         if (degrees == 0) return bmp
         val m = Matrix().apply { postRotate(degrees.toFloat()) }
         return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-    }
-
-    private fun capSize(bmp: Bitmap, maxSide: Int): Bitmap {
-        val longest = max(bmp.width, bmp.height)
-        if (longest <= maxSide) return bmp
-        val scale = maxSide.toFloat() / longest.toFloat()
-        return Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true)
     }
 }

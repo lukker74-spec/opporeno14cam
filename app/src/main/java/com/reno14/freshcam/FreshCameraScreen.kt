@@ -135,7 +135,7 @@ private fun resolveLensAndRatio(displayZoom: Float, currentLens: LensType): Pair
 fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v22", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v24", Context.MODE_PRIVATE) }
     var state by remember {
         val savedPresetName = prefs.getString("cloud_preset", FreeCloudPreset.CUSTOM_FREE.name)
         val savedPreset = FreeCloudPreset.entries.firstOrNull { it.name == savedPresetName } ?: FreeCloudPreset.CUSTOM_FREE
@@ -151,6 +151,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                 jpegQuality = prefs.getInt("jpeg_quality", 97).coerceIn(85, 100),
                 gridEnabled = prefs.getBoolean("grid_enabled", true),
                 stabilizationEnabled = prefs.getBoolean("stab_enabled", true),
+                hwTeleBoostEnabled = prefs.getBoolean("hw_tele_boost", true),
                 postSavePolishEnabled = prefs.getBoolean("post_polish", false),
                 videoResolution = savedVideo
             )
@@ -165,10 +166,12 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
         state.jpegQuality,
         state.gridEnabled,
         state.stabilizationEnabled,
+        state.hwTeleBoostEnabled,
         state.postSavePolishEnabled,
         state.videoResolution
     ) {
         prefs.edit()
+            .putBoolean("hw_tele_boost", state.hwTeleBoostEnabled)
             .putString("cloud_key", state.cloudApiKey)
             .putString("cloud_url", state.cloudEndpointUrl)
             .putString("cloud_preset", state.freeCloudPreset.name)
@@ -260,6 +263,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
     LaunchedEffect(
         previewView,
         state.activeLens,
+        state.hwTeleBoostEnabled,
         state.captureFormat,
         state.forceLogicalHwExtensions,
         state.videoResolution,
@@ -475,10 +479,58 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                 state.activeHardwareExtension == null &&
                 (state.activeLens == LensType.MAIN_50MP || state.activeLens == LensType.TELE_50MP)
 
+            // Pillola a 1 tocco per attivare/disattivare il Boost Hardware Tele (ExtensionMode.NIGHT Oppo) per confronti rapidi!
+            if (state.shootingMode == ShootingMode.PHOTO || state.shootingMode == ShootingMode.TELE_HW) {
+                val teleBoostActiveNow = state.activeHardwareExtension == "HW Tele+"
+                val teleBoostArmed = state.hwTeleBoostEnabled || state.shootingMode == ShootingMode.TELE_HW
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            when {
+                                teleBoostActiveNow -> Color(0xFF2E7D32).copy(alpha = 0.96f)
+                                teleBoostArmed -> Color(0xFF1B5E20).copy(alpha = 0.78f)
+                                else -> Color.Black.copy(alpha = 0.65f)
+                            }
+                        )
+                        .border(
+                            1.dp,
+                            if (teleBoostActiveNow) Color(0xFFA5D6A7) else if (teleBoostArmed) Color(0xFF66BB6A) else Color.White.copy(alpha = 0.35f),
+                            RoundedCornerShape(16.dp)
+                        )
+                        .clickable {
+                            if (state.shootingMode == ShootingMode.TELE_HW) {
+                                state = state.copy(
+                                    shootingMode = ShootingMode.PHOTO,
+                                    hwTeleBoostEnabled = false,
+                                    bannerMessage = "Tele HW+ SPENTO (Ottica standard)"
+                                )
+                            } else {
+                                val next = !state.hwTeleBoostEnabled
+                                state = state.copy(
+                                    hwTeleBoostEnabled = next,
+                                    bannerMessage = if (next) "Tele HW+ ATTIVO (usa HW Oppo su >= 3.5x)" else "Tele HW+ SPENTO (Ottica standard per confronto)"
+                                )
+                            }
+                        }
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        text = when {
+                            teleBoostActiveNow -> "HW Tele+ ON"
+                            teleBoostArmed -> "Tele HW+"
+                            else -> "Tele Std"
+                        },
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             val aiButtonText = when {
                 rawInRamActiveNow && state.aiPreset.isEnabled -> "RAW+${state.aiPreset.shortBadge}"
                 rawInRamActiveNow -> "RAW→JPG"
-                state.activeHardwareExtension != null -> state.activeHardwareExtension!!
                 !state.aiPreset.isEnabled -> "AI Off"
                 else -> state.aiPreset.shortBadge
             }
@@ -744,7 +796,18 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
                         modifier = Modifier
                             .clickable {
-                                state = state.copy(shootingMode = mode, bannerMessage = "Modalità ${mode.label}")
+                                if (mode == ShootingMode.TELE_HW && state.displayZoom < 3.45f) {
+                                    val (resolvedLens, resolvedRatio) = resolveLensAndRatio(3.5f, LensType.MAIN_50MP)
+                                    state = state.copy(
+                                        shootingMode = mode,
+                                        displayZoom = 3.5f,
+                                        activeLens = resolvedLens,
+                                        lensZoomRatio = resolvedRatio,
+                                        bannerMessage = "Tele HW+ 3.5x (Pipeline Multi-Frame Oppo)"
+                                    )
+                                } else {
+                                    state = state.copy(shootingMode = mode, bannerMessage = "Modalità ${mode.label}")
+                                }
                             }
                             .padding(vertical = 3.dp)
                     )
@@ -923,9 +986,9 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("AI Locale Full-Res v22 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("AI Locale GPU v24 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Text(
-                        text = "Motore 4-Core Parallelo a piena risoluzione (< 1s, zero blocchi di memoria): HDR Locale + Pulizia Ombre + Nitidezza adattiva + Vibrance con proporzioni esatte.",
+                        text = "Motore su GPU Mali OpenGL ES (~0.2s anche in APK Debug): Local HDR + Pulizia Ombre + Clarity + Micro-Nitidezza + Vibrance con rotazione hardware e proporzioni esatte.",
                         fontSize = 11.sp,
                         color = Color(0xFF81C784)
                     )
@@ -1112,7 +1175,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & AI (v22)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto & HW Tele+ (v24)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text("Estensioni HW: ${state.hwExtensionsReport}", fontSize = 11.sp, color = Color(0xFF81C784))
                     Text("Sensori: ${state.sensorCapabilitiesReport}", fontSize = 11.sp, color = Color(0xFF4FC3F7))
@@ -1139,10 +1202,16 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                     HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    Text("ESTENSIONI HARDWARE (NOTTE / RITRATTO)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF81C784))
+                    Text("BOOST HARDWARE TELEOBIETTIVO (PIPELINE OPPO)", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color(0xFF81C784))
                     ToggleRow(
-                        title = "Forza Camera Logica per Estensioni HW",
-                        subtitle = "Usa la camera logica Oppo in modalità Notte e Ritratto",
+                        title = "Potenziamento Hardware Tele (HW Tele+)",
+                        subtitle = "Usa la pipeline multi-frame Notte di Oppo in automatico da 3.5x in su anche in Foto (salvataggio diretto anti-blocco)",
+                        checked = state.hwTeleBoostEnabled,
+                        onChange = { state = state.copy(hwTeleBoostEnabled = it) }
+                    )
+                    ToggleRow(
+                        title = "Usa Camera Logica Oppo per HW Tele+ / Ritratto",
+                        subtitle = "Necessario su Reno 14 perché Oppo espone il multi-frame solo sulla camera logica ID0",
                         checked = state.forceLogicalHwExtensions,
                         onChange = { state = state.copy(forceLogicalHwExtensions = it) }
                     )

@@ -129,7 +129,7 @@ enum class ShootingMode(val label: String) {
     PHOTO("Foto"),
     VIDEO("Video"),
     PORTRAIT("Ritratto"),
-    NIGHT("Notte")
+    TELE_HW("Tele HW+")
 }
 
 enum class FlashMode(val label: String) {
@@ -165,6 +165,8 @@ data class FreshCamState(
     val jpegQuality: Int = 97,
     val activeLens: LensType = LensType.MAIN_50MP,
     val detectedLenses: List<PhysicalLensInfo> = emptyList(),
+    // v24: Usa ExtensionMode.NIGHT di Oppo sulla camera logica per potenziare il Teleobiettivo (>= 3.5x) anche in Foto
+    val hwTeleBoostEnabled: Boolean = true,
     val forceLogicalHwExtensions: Boolean = true,
     val activeHardwareExtension: String? = null,
     val hwExtensionsReport: String = "Scansione estensioni HW...",
