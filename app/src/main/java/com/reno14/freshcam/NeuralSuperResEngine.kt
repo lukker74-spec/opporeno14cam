@@ -30,7 +30,8 @@ data class NeuralProcessResult(
  * - Zero cicli Kotlin da 12 milioni di pixel su CPU in Debug mode!
  * - Fallback automatico su CPU intera leggera solo se EGL non è disponibile.
  */
-class NeuralSuperResEngine(@Suppress("UNUSED_PARAMETER") private val context: Context) {
+class NeuralSuperResEngine(private val context: Context) {
+    private val tfliteRunner = TfliteSuperResRunner(context, "pl_f28b5.tflite")
 
     fun processSingleFrame(
         sourceFrame: Bitmap,
@@ -144,6 +145,21 @@ class NeuralSuperResEngine(@Suppress("UNUSED_PARAMETER") private val context: Co
                 working = cloudBmp
             }
             parts.add(statusMsg)
+        }
+
+        if (aiPreset == UnifiedAiPreset.TFLITE_EDSR_2X || aiPreset == UnifiedAiPreset.REAL_ESRGAN_4X) {
+            val blend = if (isHighZoom) 0.90f else 0.78f
+            val (srBmp, srLabel) = tfliteRunner.enhanceBitmap(working, blendStrength = blend)
+            if (srBmp != null) {
+                if (srBmp !== working && working !== sourceFrame && !working.isRecycled) {
+                    working.recycle()
+                }
+                working = srBmp
+                val secStr = String.format(Locale.US, "%.2fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
+                parts.add("$srLabel ($secStr)")
+            } else {
+                parts.add("TFLite non trovato (fallback GPU)")
+            }
         }
 
         return NeuralProcessResult(

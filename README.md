@@ -7,3 +7,9 @@
   - Deduplicazione della sessione (`BindSignature`): cambiare zoom (`3.5x ↔ 7x`) mentre `HW Tele+` è attivo non smonta né ricrea più la `CameraExtensionSession`.
   - Rimossi `CAPTURE_MODE_MAXIMIZE_QUALITY` e conflitti Flash sull'estensione, aggiunto osservatore `zoomState` per applicare con precisione `3.5x`, **Watchdog automatico da 9,5s** (sblocca e ripristina se l'HAL stalla) e **cooldown 350ms** tra scatti consecutivi.
 - **Include tutto il motore GPU veloce della v23 (`GlPhotoEnhancer.kt`):** AI Locale su GPU Mali (~0,2s, spenta all'avvio).
+
+- **v25:** Timeout adattivo anti-blocco per `HW Tele+` esteso a **18s** (3.5x–10x) e **28s** (20x+ in poca luce) per completare le pose lunghe multi-frame di Oppo senza interruzioni premature.
+
+- **v26:** Supporto opzionale integrato per il modello **EDSR 2x (`pl_f28b5.tflite`, `960x540 -> 1920x1080`, FLOAT32)** tramite `org.tensorflow:tensorflow-lite:2.16.1`, selezionabile come preset opzionale (`TFLite 2x`) e disattivato all'avvio.
+
+- **v27:** Supporto opzionale integrato per **Real-ESRGAN-x4plus (`real_esrgan_x4plus.tflite`, `128x128 -> 512x512`, FLOAT32 `0.0..1.0`)** tramite griglia 3x3 di riquadri, mantenendo `pl_f28b5.tflite` (`TFLite 2x`) e la disattivazione all'avvio.

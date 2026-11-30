@@ -864,7 +864,8 @@ class FreshCameraEngine(
             snapshot.postSavePolishEnabled ||
             digitalExtraZoom > 1.03f
 
-        onStatus("Scatto $extLabel (tieni fermo)...")
+        val poseHint = if (snapshot.displayZoom >= 10.0f) "posa lunga, tieni fermo" else "tieni fermo"
+        onStatus("Scatto $extLabel ($poseHint)...")
 
         val completed = AtomicBoolean(false)
         val watchdog = Runnable {
@@ -875,7 +876,9 @@ class FreshCameraEngine(
                 rebindLastPreview(forceRebind = true)
             }
         }
-        mainHandler.postDelayed(watchdog, 9500L)
+        // v25: Timeout adattivo per pose lunghe multi-frame Oppo (18s fino a 10x, 28s a 20x+ al buio)
+        val watchdogMs = if (snapshot.displayZoom >= 10.0f) 28000L else 18000L
+        mainHandler.postDelayed(watchdog, watchdogMs)
 
         fun finishUnlockWithCooldown() {
             mainHandler.postDelayed({

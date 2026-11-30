@@ -83,7 +83,9 @@ enum class UnifiedAiPreset(
     LOCAL_MED("AI Media", "AI Locale · Media (HDR + Ombre + Nitidezza)", true, false, 2),
     LOCAL_HIGH("AI Alta", "AI Locale · Alta (Massimo Contrasto & Dettaglio)", true, false, 3),
     CLOUD_FREE_MED("Cloud Media", "Cloud Esterno · Media", true, true, 2),
-    CLOUD_FREE_HIGH("Cloud Alta", "Cloud Esterno · Alta", true, true, 3)
+    CLOUD_FREE_HIGH("Cloud Alta", "Cloud Esterno · Alta", true, true, 3),
+    TFLITE_EDSR_2X("TFLite 2x", "Modello TFLite EDSR 2x (960x540 -> 1920x1080)", true, false, 4),
+    REAL_ESRGAN_4X("ESRGAN 4x", "Modello TFLite Real-ESRGAN 4x (128x128 -> 512x512, 0..1)", true, false, 5)
 }
 
 enum class FreeCloudPreset(val label: String, val url: String) {
