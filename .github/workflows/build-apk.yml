@@ -1,4 +1,4 @@
-name: Build Reno14 FreshCam v30 ESRGAN Priority Fix APK
+name: Build Reno14 FreshCam v31 TFLite Safe Alloc APK
 
 on:
   push:
@@ -76,5 +76,5 @@ jobs:
       - name: Upload APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Reno14-FreshCam-v30-ESRGAN-4x-APK
+          name: Reno14-FreshCam-v31-TFLite-Safe-APK
           path: ${{ steps.find_dir.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
