@@ -5,8 +5,11 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.util.Log
 import org.tensorflow.lite.Interpreter
+import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.MappedByteBuffer
+import java.nio.channels.FileChannel
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -42,20 +45,53 @@ class TfliteSuperResRunner(
     @Volatile
     private var loadAttempted = false
 
+    @Volatile
+    private var lastErrorSummary: String = ""
+
     private val lock = Any()
 
+    fun getLastErrorSummary(): String = lastErrorSummary
+
+    private fun tryMapAssetFile(name: String): MappedByteBuffer? {
+        return try {
+            context.assets.openFd(name).use { afd ->
+                FileInputStream(afd.fileDescriptor).channel.use { ch ->
+                    ch.map(FileChannel.MapMode.READ_ONLY, afd.startOffset, afd.declaredLength)
+                }
+            }
+        } catch (t: Throwable) {
+            Log.w(TAG, "openFd/map non riuscito per $name: ${t.message}")
+            null
+        }
+    }
+
     private fun openInterpreterFromAssets(name: String): Interpreter? {
+        val opts = Interpreter.Options().apply {
+            numThreads = 4
+        }
+        val mapped = tryMapAssetFile(name)
+        if (mapped != null) {
+            return try {
+                Interpreter(mapped, opts)
+            } catch (t: Throwable) {
+                lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "init").take(45)
+                Log.w(TAG, "Interpreter(mapped) fallito per $name: ${t.message}")
+                null
+            }
+        }
+
         return try {
             val bytes = context.assets.open(name).use { it.readBytes() }
-            if (bytes.size < 64) return null
+            if (bytes.size < 64) {
+                lastErrorSummary = "asset_vuoto"
+                return null
+            }
             val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
             buf.put(bytes)
             buf.rewind()
-            val opts = Interpreter.Options().apply {
-                numThreads = 4
-            }
             Interpreter(buf, opts)
         } catch (t: Throwable) {
+            lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "load").take(45)
             Log.w(TAG, "Asset $name non caricato: ${t.message}")
             null
         }
@@ -227,6 +263,7 @@ class TfliteSuperResRunner(
             val badge = if (model.isTiledX4) "Real-ESRGAN 4x" else "TFLite EDSR 2x"
             finalBmp to badge
         } catch (t: Throwable) {
+            lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "run").take(45)
             Log.e(TAG, "Errore inferenza TFLite su ${model.assetName}", t)
             null to ""
         }

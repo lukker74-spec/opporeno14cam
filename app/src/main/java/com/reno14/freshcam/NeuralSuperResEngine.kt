@@ -158,7 +158,8 @@ class NeuralSuperResEngine(private val context: Context) {
                 val secStr = String.format(Locale.US, "%.2fs", (SystemClock.elapsedRealtime() - t0) / 1000.0)
                 parts.add("$srLabel ($secStr)")
             } else {
-                parts.add("TFLite non trovato (fallback GPU)")
+                val errTxt = tfliteRunner.getLastErrorSummary()
+                parts.add(if (errTxt.isNotBlank()) "TFLite err [$errTxt] (GPU)" else "TFLite non trovato (fallback GPU)")
             }
         }
 
