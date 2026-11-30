@@ -28,7 +28,7 @@ jobs:
             echo "dir=$(dirname "$FOUND")" >> $GITHUB_OUTPUT
           fi
 
-      - name: Prepare assets and clean legacy files
+      - name: Prepare assets and reassemble split TFLite model
         working-directory: ${{ steps.find_dir.outputs.dir }}
         run: |
           rm -f app/src/main/java/com/reno14/freshcam/GenerativeSuperResEngine.kt
@@ -36,16 +36,27 @@ jobs:
           rm -f app/src/main/assets/superres.tflite
           rm -rf app/src/main/assets/models
           mkdir -p app/src/main/assets
+
           if [ -f "real_esrgan_x4plus.tflite" ]; then
             cp real_esrgan_x4plus.tflite app/src/main/assets/real_esrgan_x4plus.tflite
           elif [ -f "../real_esrgan_x4plus.tflite" ]; then
             cp ../real_esrgan_x4plus.tflite app/src/main/assets/real_esrgan_x4plus.tflite
+          elif ls -1v app/src/main/assets/real_esrgan_x4plus.tflite.part_* 1>/dev/null 2>&1; then
+            cat $(ls -1v app/src/main/assets/real_esrgan_x4plus.tflite.part_*) > app/src/main/assets/real_esrgan_x4plus.tflite
+            rm -f app/src/main/assets/real_esrgan_x4plus.tflite.part_*
+          elif ls -1v real_esrgan_x4plus.tflite.part_* 1>/dev/null 2>&1; then
+            cat $(ls -1v real_esrgan_x4plus.tflite.part_*) > app/src/main/assets/real_esrgan_x4plus.tflite
+          elif ls -1v ../real_esrgan_x4plus.tflite.part_* 1>/dev/null 2>&1; then
+            cat $(ls -1v ../real_esrgan_x4plus.tflite.part_*) > app/src/main/assets/real_esrgan_x4plus.tflite
           fi
+
           if [ -f "pl_f28b5.tflite" ]; then
             cp pl_f28b5.tflite app/src/main/assets/pl_f28b5.tflite
           elif [ -f "../pl_f28b5.tflite" ]; then
             cp ../pl_f28b5.tflite app/src/main/assets/pl_f28b5.tflite
           fi
+
+          ls -lh app/src/main/assets/ || true
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
