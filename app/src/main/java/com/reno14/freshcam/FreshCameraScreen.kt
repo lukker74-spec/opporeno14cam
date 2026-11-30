@@ -135,7 +135,7 @@ private fun resolveLensAndRatio(displayZoom: Float, currentLens: LensType): Pair
 fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v27", Context.MODE_PRIVATE) }
+    val prefs = remember(context) { context.getSharedPreferences("freshcam_prefs_v28", Context.MODE_PRIVATE) }
     var state by remember {
         val savedPresetName = prefs.getString("cloud_preset", FreeCloudPreset.CUSTOM_FREE.name)
         val savedPreset = FreeCloudPreset.entries.firstOrNull { it.name == savedPresetName } ?: FreeCloudPreset.CUSTOM_FREE
@@ -986,7 +986,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("AI Locale GPU + Real-ESRGAN 4x / TFLite v27 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                    Text("AI Locale GPU + ESRGAN 4x / TFLite 2x v28 (Spenta all'avvio)", fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Text(
                         text = "Motore su GPU Mali OpenGL ES (~0.2s anche in APK Debug): Local HDR + Pulizia Ombre + Clarity + Micro-Nitidezza + Vibrance con rotazione hardware e proporzioni esatte.",
                         fontSize = 11.sp,
@@ -1001,7 +1001,9 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                             UnifiedAiPreset.OFF,
                             UnifiedAiPreset.LOCAL_LOW,
                             UnifiedAiPreset.LOCAL_MED,
-                            UnifiedAiPreset.LOCAL_HIGH
+                            UnifiedAiPreset.LOCAL_HIGH,
+                            UnifiedAiPreset.TFLITE_EDSR_2X,
+                            UnifiedAiPreset.REAL_ESRGAN_4X
                         ).forEach { preset ->
                             FilterChip(
                                 selected = state.aiPreset == preset,
@@ -1175,7 +1177,7 @@ fun FreshCameraScreen(lifecycleOwner: LifecycleOwner) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 20.dp, vertical = 12.dp)
                 ) {
-                    Text("Impostazioni Foto & HW Tele+ (v27)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("Impostazioni Foto & HW Tele+ (v28)", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
                     Spacer(modifier = Modifier.height(4.dp))
                     Text("Estensioni HW: ${state.hwExtensionsReport}", fontSize = 11.sp, color = Color(0xFF81C784))
                     Text("Sensori: ${state.sensorCapabilitiesReport}", fontSize = 11.sp, color = Color(0xFF4FC3F7))

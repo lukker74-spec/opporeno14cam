@@ -13,3 +13,5 @@
 - **v26:** Supporto opzionale integrato per il modello **EDSR 2x (`pl_f28b5.tflite`, `960x540 -> 1920x1080`, FLOAT32)** tramite `org.tensorflow:tensorflow-lite:2.16.1`, selezionabile come preset opzionale (`TFLite 2x`) e disattivato all'avvio.
 
 - **v27:** Supporto opzionale integrato per **Real-ESRGAN-x4plus (`real_esrgan_x4plus.tflite`, `128x128 -> 512x512`, FLOAT32 `0.0..1.0`)** tramite griglia 3x3 di riquadri, mantenendo `pl_f28b5.tflite` (`TFLite 2x`) e la disattivazione all'avvio.
+
+- **v28:** Aggiunti i chip selezionabili **TFLite 2x** (`pl_f28b5.tflite`) ed **ESRGAN 4x** (`real_esrgan_x4plus.tflite`) nel pannello AI Locale così da poterli attivare esplicitamente oltre a `AI Alta`.
