@@ -5,7 +5,9 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.util.Log
 import org.tensorflow.lite.Interpreter
+import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.MappedByteBuffer
@@ -71,11 +73,39 @@ class TfliteSuperResRunner(
         }
     }
 
+    private fun tryMapViaCacheFile(name: String): MappedByteBuffer? {
+        return try {
+            val cacheDir = File(context.cacheDir, "tflite_models").apply { mkdirs() }
+            val outFile = File(cacheDir, name)
+            if (!outFile.exists() || outFile.length() < 64L) {
+                context.assets.open(name).use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                        }
+                        output.flush()
+                    }
+                }
+            }
+            if (!outFile.exists() || outFile.length() < 64L) return null
+            FileInputStream(outFile).channel.use { ch ->
+                ch.map(FileChannel.MapMode.READ_ONLY, 0L, outFile.length())
+            }
+        } catch (t: Throwable) {
+            lastErrorSummary = "$name:${t.javaClass.simpleName}:${(t.message ?: "cache").take(40)}"
+            Log.w(TAG, "Map via cache fallito per $name: ${t.message}")
+            null
+        }
+    }
+
     private fun openInterpreterFromAssets(name: String): Interpreter? {
         val opts = Interpreter.Options().apply {
-            numThreads = 4
+            numThreads = 2
         }
-        val mapped = tryMapAssetFile(name)
+        val mapped = tryMapAssetFile(name) ?: tryMapViaCacheFile(name)
         if (mapped != null) {
             return try {
                 Interpreter(mapped, opts)
@@ -85,22 +115,10 @@ class TfliteSuperResRunner(
                 null
             }
         }
-
-        return try {
-            val bytes = context.assets.open(name).use { it.readBytes() }
-            if (bytes.size < 64) {
-                lastErrorSummary = "$name:asset_vuoto"
-                return null
-            }
-            val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
-            buf.put(bytes)
-            buf.rewind()
-            Interpreter(buf, opts)
-        } catch (t: Throwable) {
-            lastErrorSummary = "$name:${t.javaClass.simpleName}:${(t.message ?: "load").take(40)}"
-            Log.w(TAG, "Asset $name non caricato: ${t.message}")
-            null
+        if (lastErrorSummary.isBlank()) {
+            lastErrorSummary = "$name:map_non_riuscito"
         }
+        return null
     }
 
     private fun loadSpecificModel(assetName: String, forceTiledX4: Boolean): LoadedModel? {

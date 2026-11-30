@@ -19,3 +19,5 @@
 - **v29:** Caricamento TFLite tramite `AssetFileDescriptor` + `FileChannel.map` (risparmio RAM su 64 MB) e diagnostica rapida in banner in caso di errore runtime.
 
 - **v30:** Separazione netta tra `ESRGAN 4x` (`real_esrgan_x4plus.tflite`) e `TFLite 2x` (`pl_f28b5.tflite`) senza fallback incrociato su `pl_f28b5.tflite` quando si seleziona `ESRGAN 4x`.
+
+- **v31:** Mappatura tramite cache + `FileChannel.map` (senza allocazione diretta in RAM da ~64 MB) e `numThreads = 2` per maggiore stabilità su modelli Real-ESRGAN grandi.

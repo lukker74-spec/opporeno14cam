@@ -12,8 +12,8 @@ android {
         applicationId = "com.reno14.freshcam"
         minSdk = 29
         targetSdk = 35
-        versionCode = 36
-        versionName = "30.0.0-esrgan-priority-fix"
+        versionCode = 37
+        versionName = "31.0.0-tflite-safe-alloc"
     }
 
     buildTypes {
