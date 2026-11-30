@@ -149,7 +149,11 @@ class NeuralSuperResEngine(private val context: Context) {
 
         if (aiPreset == UnifiedAiPreset.TFLITE_EDSR_2X || aiPreset == UnifiedAiPreset.REAL_ESRGAN_4X) {
             val blend = if (isHighZoom) 0.90f else 0.78f
-            val (srBmp, srLabel) = tfliteRunner.enhanceBitmap(working, blendStrength = blend)
+            val (srBmp, srLabel) = tfliteRunner.enhanceBitmap(
+                source = working,
+                preferEsrgan4x = (aiPreset == UnifiedAiPreset.REAL_ESRGAN_4X),
+                blendStrength = blend
+            )
             if (srBmp != null) {
                 if (srBmp !== working && working !== sourceFrame && !working.isRecycled) {
                     working.recycle()

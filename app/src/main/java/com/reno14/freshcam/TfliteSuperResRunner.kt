@@ -21,8 +21,8 @@ import kotlin.math.roundToInt
  */
 class TfliteSuperResRunner(
     private val context: Context,
-    private val primaryAsset: String = "real_esrgan_x4plus.tflite",
-    private val fallbackAsset: String = "pl_f28b5.tflite"
+    private val esrganAsset: String = "real_esrgan_x4plus.tflite",
+    private val edsrAsset: String = "pl_f28b5.tflite"
 ) {
     companion object {
         private const val TAG = "Reno14TfliteSR"
@@ -40,10 +40,16 @@ class TfliteSuperResRunner(
     )
 
     @Volatile
-    private var loadedModel: LoadedModel? = null
+    private var esrganModel: LoadedModel? = null
 
     @Volatile
-    private var loadAttempted = false
+    private var edsrModel: LoadedModel? = null
+
+    @Volatile
+    private var esrganLoadAttempted = false
+
+    @Volatile
+    private var edsrLoadAttempted = false
 
     @Volatile
     private var lastErrorSummary: String = ""
@@ -74,7 +80,7 @@ class TfliteSuperResRunner(
             return try {
                 Interpreter(mapped, opts)
             } catch (t: Throwable) {
-                lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "init").take(45)
+                lastErrorSummary = "$name:${t.javaClass.simpleName}:${(t.message ?: "init").take(40)}"
                 Log.w(TAG, "Interpreter(mapped) fallito per $name: ${t.message}")
                 null
             }
@@ -83,7 +89,7 @@ class TfliteSuperResRunner(
         return try {
             val bytes = context.assets.open(name).use { it.readBytes() }
             if (bytes.size < 64) {
-                lastErrorSummary = "asset_vuoto"
+                lastErrorSummary = "$name:asset_vuoto"
                 return null
             }
             val buf = ByteBuffer.allocateDirect(bytes.size).order(ByteOrder.nativeOrder())
@@ -91,40 +97,27 @@ class TfliteSuperResRunner(
             buf.rewind()
             Interpreter(buf, opts)
         } catch (t: Throwable) {
-            lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "load").take(45)
+            lastErrorSummary = "$name:${t.javaClass.simpleName}:${(t.message ?: "load").take(40)}"
             Log.w(TAG, "Asset $name non caricato: ${t.message}")
             null
         }
     }
 
-    private fun ensureModel(): LoadedModel? {
-        loadedModel?.let { return it }
-        if (loadAttempted) return null
-        return synchronized(lock) {
-            loadedModel?.let { return it }
-            loadAttempted = true
-            val chosenAsset: String
-            val p = openInterpreterFromAssets(primaryAsset)
-            val interp = if (p != null) {
-                chosenAsset = primaryAsset
-                p
-            } else {
-                chosenAsset = fallbackAsset
-                openInterpreterFromAssets(fallbackAsset) ?: return null
-            }
-
+    private fun loadSpecificModel(assetName: String, forceTiledX4: Boolean): LoadedModel? {
+        val interp = openInterpreterFromAssets(assetName) ?: return null
+        return try {
             val inShape = interp.getInputTensor(0).shape()
             val outShape = interp.getOutputTensor(0).shape()
-            val inH = if (inShape.size >= 3 && inShape[1] > 0) inShape[1] else 128
-            val inW = if (inShape.size >= 3 && inShape[2] > 0) inShape[2] else 128
-            val outH = if (outShape.size >= 3 && outShape[1] > 0) outShape[1] else inH * 4
-            val outW = if (outShape.size >= 3 && outShape[2] > 0) outShape[2] else inW * 4
+            val inH = if (inShape.size >= 3 && inShape[1] > 0) inShape[1] else if (forceTiledX4) 128 else 540
+            val inW = if (inShape.size >= 3 && inShape[2] > 0) inShape[2] else if (forceTiledX4) 128 else 960
+            val outH = if (outShape.size >= 3 && outShape[1] > 0) outShape[1] else inH * (if (forceTiledX4) 4 else 2)
+            val outW = if (outShape.size >= 3 && outShape[2] > 0) outShape[2] else inW * (if (forceTiledX4) 4 else 2)
 
-            val normZeroOne = (inW == 128 && inH == 128) || chosenAsset.contains("esrgan", ignoreCase = true)
-            val tiledX4 = (inW == 128 && inH == 128)
+            val normZeroOne = forceTiledX4 || (inW == 128 && inH == 128) || assetName.contains("esrgan", ignoreCase = true)
+            val tiledX4 = forceTiledX4 || (inW == 128 && inH == 128)
 
             LoadedModel(
-                assetName = chosenAsset,
+                assetName = assetName,
                 interpreter = interp,
                 inH = inH,
                 inW = inW,
@@ -132,7 +125,31 @@ class TfliteSuperResRunner(
                 outW = outW,
                 normalizeZeroToOne = normZeroOne,
                 isTiledX4 = tiledX4
-            ).also { loadedModel = it }
+            )
+        } catch (t: Throwable) {
+            lastErrorSummary = "$assetName:${t.javaClass.simpleName}:${(t.message ?: "shape").take(40)}"
+            try { interp.close() } catch (_: Throwable) {}
+            null
+        }
+    }
+
+    private fun ensureModelForPreset(preferEsrgan4x: Boolean): LoadedModel? {
+        return synchronized(lock) {
+            if (preferEsrgan4x) {
+                esrganModel?.let { return@synchronized it }
+                if (!esrganLoadAttempted) {
+                    esrganLoadAttempted = true
+                    esrganModel = loadSpecificModel(esrganAsset, forceTiledX4 = true)
+                }
+                esrganModel
+            } else {
+                edsrModel?.let { return@synchronized it }
+                if (!edsrLoadAttempted) {
+                    edsrLoadAttempted = true
+                    edsrModel = loadSpecificModel(edsrAsset, forceTiledX4 = false)
+                }
+                edsrModel
+            }
         }
     }
 
@@ -177,8 +194,12 @@ class TfliteSuperResRunner(
         }
     }
 
-    fun enhanceBitmap(source: Bitmap, blendStrength: Float = 0.85f): Pair<Bitmap?, String> {
-        val model = ensureModel() ?: return null to ""
+    fun enhanceBitmap(
+        source: Bitmap,
+        preferEsrgan4x: Boolean,
+        blendStrength: Float = 0.85f
+    ): Pair<Bitmap?, String> {
+        val model = ensureModelForPreset(preferEsrgan4x) ?: return null to ""
         return try {
             val srCanvasBmp: Bitmap = if (model.isTiledX4) {
                 val grid = 3
@@ -263,7 +284,7 @@ class TfliteSuperResRunner(
             val badge = if (model.isTiledX4) "Real-ESRGAN 4x" else "TFLite EDSR 2x"
             finalBmp to badge
         } catch (t: Throwable) {
-            lastErrorSummary = t.javaClass.simpleName + ":" + (t.message ?: "run").take(45)
+            lastErrorSummary = "${model.assetName}:${t.javaClass.simpleName}:${(t.message ?: "run").take(40)}"
             Log.e(TAG, "Errore inferenza TFLite su ${model.assetName}", t)
             null to ""
         }
@@ -301,10 +322,16 @@ class TfliteSuperResRunner(
     fun close() {
         synchronized(lock) {
             try {
-                loadedModel?.interpreter?.close()
+                esrganModel?.interpreter?.close()
             } catch (_: Throwable) {
             } finally {
-                loadedModel = null
+                esrganModel = null
+            }
+            try {
+                edsrModel?.interpreter?.close()
+            } catch (_: Throwable) {
+            } finally {
+                edsrModel = null
             }
         }
     }
